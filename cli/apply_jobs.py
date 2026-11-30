@@ -54,7 +54,7 @@ try:
     import core.captcha as _captcha
     from core import site_accounts
     from core import (ai_extras, browser_policy, click_patch, dates, default_answers, form_check, form_snapshot, geo,
-                      inbox, job_page, job_screenshots, run_watch, secret_store, site_access, submit_guard,
+                      inbox, job_page, job_screenshots, page_prep, run_watch, secret_store, site_access, submit_guard,
                       usage_meter)
 except ImportError:
     import backend.core.shared_config as config
@@ -72,8 +72,8 @@ except ImportError:
     import backend.core.captcha as _captcha
     from backend.core import site_accounts
     from backend.core import (ai_extras, browser_policy, click_patch, dates, default_answers, form_check,
-                              form_snapshot, geo, inbox, job_page, job_screenshots, run_watch, secret_store,
-                              site_access, submit_guard, usage_meter)
+                              form_snapshot, geo, inbox, job_page, job_screenshots, page_prep, run_watch,
+                              secret_store, site_access, submit_guard, usage_meter)
 
 # Workday's checkboxes, radio buttons and buttons need real mouse clicks.
 click_patch.apply()
@@ -443,6 +443,93 @@ async def field_origin(browser_session, index: int) -> str:
         return ""
 
 
+_QUESTION_FILLER = {"the", "a", "an", "you", "your", "yours", "do", "does", "did", "have", "has", "are", "is",
+                    "was", "were", "of", "to", "in", "for", "with", "or", "and", "any", "ever", "been", "this",
+                    "that", "what", "which", "please", "if", "yes", "no", "at", "on", "be", "will", "would",
+                    "can", "currently", "now", "should", "say", "applications", "application", "it", "as"}
+
+
+def _closest_user_answers(store, questions: list[dict], limit: int = 3) -> dict[str, list[tuple[str, str]]]:
+    """{question: [(saved question, the user's answer)]}: the user's own saved answers whose questions share
+    most of this one's words (filler words aside), best first. Questions with none close are left out."""
+    try:
+        mine = store.qa_user_answers() if store is not None else {}
+    except Exception:
+        mine = {}
+
+    def words(text: str) -> set[str]:
+        return {w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 1 and w not in _QUESTION_FILLER}
+
+    close = {}
+    for q in questions:
+        asked_words = words(q["question"])
+        scored = []
+        for saved, answer in mine.items():
+            saved_words = words(saved)
+            if asked_words and saved_words:
+                share = len(asked_words & saved_words) / min(len(asked_words), len(saved_words))
+                if share >= 0.5:
+                    scored.append((share, saved, answer))
+        scored.sort(key=lambda s: s[0], reverse=True)
+        if scored:
+            close[q["question"]] = [(saved, answer) for _, saved, answer in scored[:limit]]
+    return close
+
+
+# A real password box: <input type=password> that takes the focus (so the keys browser-use sends land
+# in it: when it can't focus a field it types into whatever has the focus). Asked in the app's own
+# isolated world, so the page's scripts can't fake the answer (an expando "type" on a textarea isn't
+# seen there). Focusing first lets a box that is read-only until focused (an anti-autofill trick) open.
+# A site's password box is sometimes a plain text box (shown with "show password", or masked by the site
+# itself): one that says it is the password box (its label, name, placeholder or autocomplete, in a few
+# languages) or hides what is typed counts too (the user, 2026-11-23). A textarea, a contenteditable
+# box or a text box about anything else (a cover letter, notes, a passport number) never does.
+_PASSWORD_FIELD_JS = r"""function() {
+  if (this.localName !== 'input') return false;
+  const type = String(this.type || '').toLowerCase();
+  let ok = type === 'password';
+  if (!ok && (type === 'text' || type === '')) {
+    const view = this.ownerDocument.defaultView;
+    const style = view ? view.getComputedStyle(this) : null;
+    const masked = !!style && !!style.webkitTextSecurity && style.webkitTextSecurity !== 'none';
+    const autocomplete = String(this.getAttribute('autocomplete') || '').toLowerCase();
+    const words = [this.name, this.id, this.getAttribute('placeholder'), this.getAttribute('aria-label'),
+                   ...Array.from(this.labels || []).map(label => label.innerText)].join(' ');
+    ok = masked || /(current|new)-password/.test(autocomplete) ||
+      /pass(word|wort|code)|\bpwd\b|kennwort|contrase|mot de passe|wachtwoord|parola|[şs]ifre/i.test(words);
+  }
+  if (!ok) return false;
+  this.focus();
+  return this.getRootNode().activeElement === this && !this.disabled && !this.readOnly;
+}"""
+# A password box on the page holds something (typed by the agent, the user or the browser's autofill).
+_PASSWORD_TYPED_JS = ("() => Array.from(document.querySelectorAll('input[type=password]'))"
+                      ".some(box => box.value !== '')")
+
+
+async def password_on_page(browser_session) -> bool:
+    """A password box on the current page holds a value (False when the page can't be read)."""
+    try:
+        page = await browser_session.get_current_page()
+        if page is None:
+            return False
+        return str(await page.evaluate(_PASSWORD_TYPED_JS)).lower() == "true"
+    except Exception:
+        return False
+
+
+async def is_password_field(browser_session, index: int) -> bool:
+    """The field is a password input that takes the focus, as the page shows it now (False when it can't
+    be read)."""
+    try:
+        node = await browser_session.get_element_by_index(index)
+        if node is None:
+            return False
+        return await browser_policy.call_on_node(browser_session, node, _PASSWORD_FIELD_JS) is True
+    except Exception:
+        return False
+
+
 def _origin(url: str) -> tuple | None:
     from urllib.parse import urlparse
     try:
@@ -456,7 +543,9 @@ def _origin(url: str) -> tuple | None:
 
 def _placeholders(text: str) -> set[str]:
     """Secret placeholder names in typed text: <secret>name</secret>, or the bare name."""
-    names = set(re.findall(r"<secret>(\w+)</secret>", text or ""))
+    # Any name browser-use would replace (its own pattern is <secret>(.*?)</secret>): a site's own password
+    # version is masked as password_<host>, with dots and hyphens in it.
+    names = {name.strip() for name in re.findall(r"<secret>(.*?)</secret>", text or "")}
     if (text or "").strip() in CREDENTIAL_KEYS + ("email",):
         names.add(text.strip())
     return names
@@ -1501,6 +1590,9 @@ def add_form_check_each_step(agent, profile: dict | None = None) -> None:
 
     async def with_form_check(step_info=None):
         await original(step_info)
+        note = (getattr(agent, "_langhire_ref", None) or {}).pop("prefill_note", "")
+        if note:
+            agent._message_manager._add_context_message(UserMessage(content=note))
         try:
             note = form_check.checklist_text(await form_check.scan(agent.browser_session), profile)
             if note:
@@ -1562,7 +1654,10 @@ def secrets_only_when_typing(tools: Tools, job_url: str = "", base: dict | None 
         params_dict = params if isinstance(params, dict) else getattr(params, "model_dump", lambda: {})()
         wanted = _placeholders(params_dict.get("text") or "")
         secrets = {"email": base["email"]} if base.get("email") else {}
-        credentials = wanted & set(CREDENTIAL_KEYS)
+        # The name a site's own password version is masked under (password_<site>, see `masks`): the
+        # model may type that. It means this site's password; it was typed as literal text before.
+        variants = {name for name in wanted if re.fullmatch(r"password_\S+", name)}
+        credentials = (wanted & set(CREDENTIAL_KEYS)) | ({"password"} if variants else set())
         if credentials:
             session = kwargs.get("browser_session")
             page_url = await session.get_current_page_url() if session is not None else ""
@@ -1592,18 +1687,44 @@ def secrets_only_when_typing(tools: Tools, job_url: str = "", base: dict | None 
                 return ActionResult(error=(
                     f"Not typed: this form sends to {_host_of(destination) or destination[:60]} ({refused}). "
                     "Don't enter account details here."))
+            if "password" in credentials and not await is_password_field(session, params_dict.get("index", -1)):
+                # Every check above is about the site; this one is about the field. A cover letter,
+                # a notes box or a search field on the right site still never gets the password.
+                return ActionResult(error=(
+                    "Not typed: the password goes only into a password field (the site's password box), and "
+                    "this field isn't one (a cover letter, notes or another text box, or a box that can't take "
+                    "the cursor right now). Type it only into the password box."))
             trail.typed_on(page_url)
             scoped = {"account_email": base["account_email"]} if base.get("account_email") else {}
             if "password" in credentials and base.get("password"):
                 scoped["password"] = await asyncio.to_thread(site_password, page_url, base["password"])
                 if masks is not None and scoped["password"] != base["password"]:
                     masks[f"password_{site_access.site_key(page_url)}"] = scoped["password"]
+                for name in variants:      # whatever site the name says: this page's site's password
+                    scoped[name] = scoped["password"]
             from urllib.parse import urlparse
             # For this page's own site only (always https outside tests: credential_refusal requires it).
             secrets[f"{urlparse(page_url).scheme}://{urlparse(page_url).hostname}"] = scoped
         return await execute(action_name, params, *args, sensitive_data=secrets or None, **kwargs)
 
     tools.registry.execute_action = guarded
+
+
+def no_scripts_while_a_password_is_typed(tools: Tools) -> None:
+    """A script could copy a password box's value into any other field (Full auto allows scripts), so
+    none runs while a password box on the page holds one (review of 2026-11-23). Installed last, the
+    outermost check: a script refused here never reaches the submit guard, so it is never counted as
+    a possible submit. A page that can't be read lets the script go on (the submit guard still sees it)."""
+    execute = tools.registry.execute_action
+
+    async def checked(action_name, params, *args, **kwargs):
+        if action_name == "evaluate" and await password_on_page(kwargs.get("browser_session")):
+            return ActionResult(error=(
+                "Not run: a password box on this page holds a password, and a script could copy it somewhere "
+                "else. Do this step with clicks and typing instead, or after this page."))
+        return await execute(action_name, params, *args, **kwargs)
+
+    tools.registry.execute_action = checked
 
 
 # Actions that can send a form: checked by the submit guard before they run.
@@ -1948,6 +2069,7 @@ def build_tools(job: dict, domain: str, review: bool, agent_ref: dict, worker_id
     enforce_submit_policy(tools, guard, worker_id, agent_ref)
     guard_next_clicks(tools, agent_ref, worker_id)
     watch_actions(tools, agent_ref, worker_id)
+    no_scripts_while_a_password_is_typed(tools)       # last: the outermost check
 
     saved = read_jobs().get(url) or {}
     # Only when the page didn't already give a good name (saves the tokens otherwise).
@@ -1971,8 +2093,11 @@ def build_tools(job: dict, domain: str, review: bool, agent_ref: dict, worker_id
         "LAST RESORT: ask the user about a REQUIRED question that nothing answers and nothing lets you work "
         "out: a long written answer with nothing usable in the profile, resume or notes; a salary figure when "
         "none is saved; a fact about the candidate that the resume, profile and saved answers don't hold at all "
-        "(the school they went to before university, ...). Never for a date the resume or profile gives in part "
-        "(see DATES), and never for anything a DEFAULT ANSWER, the profile, the resume or a saved answer covers. "
+        "(the school they went to before university, ...); a PERSONAL FACT (a criminal record, a security "
+        "clearance, government or military service, discipline or dismissal, a non-compete) the user hasn't "
+        "answered: their DEFAULT ANSWERS line says to ask. Never for a date the resume or profile gives in part "
+        "(see DATES), and never for anything else a DEFAULT ANSWER, the profile, the resume or a saved answer "
+        "covers. "
         "Give each question whole: its form section, its full text and its choices. The run waits a few minutes "
         "for the answer; without one the job is kept for the user with these questions and the run moves on. "
         "Never ask the same question twice.",
@@ -1980,17 +2105,31 @@ def build_tools(job: dict, domain: str, review: bool, agent_ref: dict, worker_id
     )
     async def ask_for_answers(params: UnansweredQuestions, browser_session: _BrowserSessionType):
         asked = agent_ref.setdefault("asked_questions", set())
-        questions = []
+        questions, repeated = [], []
         for q in params.questions:
             text = q.question.strip()
-            if not text or _norm(text) in asked:
+            if not text:
+                continue
+            entry = {"question": text[:600], "section": q.section.strip()[:120],
+                     "options": [str(o).strip()[:120] for o in q.options[:40] if str(o).strip()],
+                     "field_type": (q.field_type or "text")[:20]}
+            if _norm(text) in asked:
+                repeated.append(entry)
                 continue        # the same question twice in one application is asked once
             asked.add(_norm(text))
-            questions.append({"question": text[:600], "section": q.section.strip()[:120],
-                              "options": [str(o).strip()[:120] for o in q.options[:40] if str(o).strip()],
-                              "field_type": (q.field_type or "text")[:20]})
+            questions.append(entry)
         questions = questions[:10]
         if not questions:
+            personal = [q for q in repeated if default_answers.is_personal_fact(q["question"])][:10]
+            if personal:
+                # Never guessed (2026-11-23): the job is kept for the user with the question on its card,
+                # answerable there and tried again with the answer, like any unanswered question.
+                try:
+                    await asyncio.to_thread(update_job, url, pending_questions=personal)
+                except Exception:
+                    pass
+                text = f"{NEEDS_YOU_PREFIX} your answer is needed: " + "; ".join(_question_text(q) for q in personal)
+                return ActionResult(is_done=True, success=False, extracted_content=text, long_term_memory=text)
             return ActionResult(error="You already asked the user about this in this application. Answer from the "
                                       "DEFAULT ANSWERS or your own judgement (log it with record_guesses) and go on.")
         store = get_memory_store()
@@ -1999,9 +2138,12 @@ def build_tools(job: dict, domain: str, review: bool, agent_ref: dict, worker_id
         # on any site, in any run.
         told, remaining = [], []
         for q in questions:
-            own = (dates.own_answer(q["question"], q["field_type"], agent_ref.get("profile"))
-                   or address_answer(q["question"], q["section"], agent_ref.get("profile"))
-                   or citizenship_answer(q["question"], agent_ref.get("profile")))
+            # A personal fact is never worked out, not even inside a combined question ("a U.S. citizen
+            # with an active Secret clearance?" would get the citizenship answer): only the user's own.
+            own = None if default_answers.is_personal_fact(q["question"]) else (
+                dates.own_answer(q["question"], q["field_type"], agent_ref.get("profile"))
+                or address_answer(q["question"], q["section"], agent_ref.get("profile"))
+                or citizenship_answer(q["question"], agent_ref.get("profile")))
             earlier = ""
             if own is None:
                 try:
@@ -2019,6 +2161,32 @@ def build_tools(job: dict, domain: str, review: bool, agent_ref: dict, worker_id
         if not remaining:
             return ActionResult(extracted_content="Not asked; the app has these:\n" + "\n".join(told)
                                                   + "\nFill them in and continue.")
+        # The user may have answered one in other words (Start's wording, another site's). Before anyone
+        # waits, the agent sees their closest saved answers and uses one it is at least 95% sure answers
+        # it (the user, 2026-11-29). Once per question: asked again, it goes to the user. Nothing close
+        # saved: straight to the user, without an extra AI step.
+        checked = agent_ref.setdefault("checked_saved_answers", set())
+        fresh = [q for q in remaining if _norm(q["question"]) not in checked]
+        close = _closest_user_answers(store, fresh) if fresh else {}
+        if close:
+            for q in fresh:
+                checked.add(_norm(q["question"]))
+                asked.discard(_norm(q["question"]))       # the next call for it is the real one
+            offered = "\n".join(
+                f"- {q['question']}\n" + "\n".join(f"    saved: {saved} -> the user's answer: {answer}"
+                                                     for saved, answer in close.get(q["question"], []))
+                + ("" if q["question"] in close else "\n    (no saved answer is close)")
+                for q in fresh)
+            print(f"  🔎 [W{worker_id}] Checking your saved answers before asking you: {len(close)} question(s)")
+            return ActionResult(extracted_content=(
+                ("The app has these:\n" + "\n".join(told) + "\n" if told else "")
+                + "Not asked yet: the user may already have answered these in other words. Each question with "
+                "the user's closest saved answers:\n" + offered + "\n"
+                "Use a saved answer only if you are at least 95% sure it answers this exact question: the same "
+                "subject and the same scope (the same country, company, skill, time or kind of record). Fill it "
+                "in from that answer and log it with record_guesses (basis 'guess', source 'saved answer: <the "
+                "saved question>'). For any question no saved answer answers that surely, call ask_for_answers "
+                "again with just those questions: the user is asked then."))
         questions = remaining
         for q in questions:
             try:
@@ -2399,21 +2567,25 @@ PAGE_CHECK_RULES = (
     "1. The user's saved answers, the candidate profile, the resume, the user's notes and instructions.\n"
     "2. The DEFAULT ANSWERS: whenever those sources say nothing special, the ordinary answer applies.\n"
     "3. Your own judgement from the profile and resume: the most sensible conservative answer. A skill, "
-    "certification, licence, clearance or tool the resume doesn't show is 'No' (never claim one); years of "
+    "certification, licence or tool the resume doesn't show is 'No' (never claim one). A PERSONAL FACT (a "
+    "criminal record, a security clearance, government or military service, discipline or dismissal, a "
+    "non-compete) is never worked out or assumed, neither 'Yes' nor 'No': only the user's own answer counts "
+    "(saved answers, profile, notes, or their own DEFAULT ANSWERS line). Years of "
     "experience with something come from the resume's dates, else 0; a list without the exact option gets the "
     "closest fit. WORK IT OUT rather than stop: whatever follows from the resume, profile and saved answers is "
     "filled in (see DATES and SMART GUESSES). Never invent skills, experience, employers, degrees, "
     "certifications, licences, a GPA, or a date with nothing behind it.\n"
     "Log every answer that came from step 2 or 3 with record_guesses (basis 'default' or 'guess'; for a guess "
     "also its source: what you worked it out from), in the same step as filling it in.\n"
-    "ASKING THE USER is the last resort, and only for a REQUIRED question of these three kinds: a long written "
+    "ASKING THE USER is the last resort, and only for a REQUIRED question of these four kinds: a long written "
     "answer (an essay) with nothing usable in the profile, resume or notes; a salary figure when no salary is "
     "saved; a fact about the candidate that the resume, profile and saved answers don't hold at all and that "
-    "can't be worked out (the school attended before university and its results, ...). A date is never asked "
+    "can't be worked out (the school attended before university and its results, ...); a PERSONAL FACT (see "
+    "step 3) that the user hasn't answered. A date is never asked "
     "when the resume or profile gives any part of it. Then call "
     "ask_for_answers once, with every such question on the page. Never ask about consent, declarations, "
     "certifications, work authorization, sponsorship, relocation, referrals, relatives, earlier employment or "
-    "applications here, non-compete agreements, background checks or self-identification: those have default "
+    "applications here, background checks or self-identification: those have default "
     "answers. Never ask the same question twice in one application.\n"
     "An OPTIONAL question that steps 1 and 2 don't answer: leave it blank.\n"
     "PAGE BY PAGE: before clicking Next, Continue, Save and Continue or Submit, check every field on the "
@@ -2506,8 +2678,12 @@ async def before_step(agent) -> None:
     except Exception:
         pass
     await wait_for_page_content(agent)
+    await settle_page(agent, agent_ref)
     if watch is not None:
         await reload_blank_page(agent, agent_ref)
+    # Before the watcher's snapshot: what code fills in is the agent's, never taken for the user's edits.
+    await prefill_standard_fields(agent, agent_ref)
+    if watch is not None:
         await watch.remember_page()
     # The page that followed the last step is here now. What it says about the application is
     # remembered, and a button that only might have sent it (Next, Save and Continue, a posting's
@@ -2572,6 +2748,63 @@ async def wait_for_page_content(agent) -> None:
             await asyncio.sleep(0.5)
     except Exception:
         pass
+
+
+# (site, indicator) pairs already waited out to the limit (see page_prep.wait_until_settled): kept
+# for the whole run, so every job and retry on that site doesn't wait for them again.
+_settle_ignored: set[tuple[str, str]] = set()
+
+
+async def settle_page(agent, agent_ref: dict) -> None:
+    """Before each step: wait, in code, while the page is still loading something (a spinner, a
+    section, a resume import), so the AI's request isn't spent seeing it and deciding to wait
+    (7% of all AI steps in the user's runs did only that). See page_prep.wait_until_settled."""
+    try:
+        from urllib.parse import urlparse
+        url = await agent.browser_session.get_current_page_url()
+        site = (urlparse(url or "").netloc or "").lower()
+        waited = await page_prep.wait_until_settled(agent.browser_session, _settle_ignored, site)
+        if waited >= 2:
+            print(f"  ⏳ Waited {waited:.0f} s for the page to finish loading")
+    except Exception:
+        pass
+
+
+async def prefill_standard_fields(agent, agent_ref: dict) -> None:
+    """Before each step: type the profile's name, email, phone, address and LinkedIn into the
+    application form's empty standard fields, in code (see page_prep.fill_standard_fields). Only on
+    a site this job's link led to (the rules account details follow), each kind of field once per
+    page, never a field the user changed. The next step is told which fields are done."""
+    profile = dict(agent_ref.get("profile") or {})
+    form_email = (agent_ref.get("secrets") or {}).get("email")
+    if form_email:      # the email for application forms (build_agent_secrets), as the agent would type it
+        profile["email"] = form_email
+    values = page_prep.standard_values(profile)
+    if not values:
+        return
+    browser = agent.browser_session
+    try:
+        url = await browser.get_current_page_url()
+        trail = agent_ref.get("trail")
+        if credential_refusal(url) or trail is None or not trail.led_to(url):
+            return
+        page = url.split("#")[0].split("?")[0]
+        done = agent_ref.setdefault("prefilled", {}).setdefault(page, set())
+        remaining = {kind: value for kind, value in values.items() if kind not in done}
+        watch = agent_ref.get("watch")
+        if watch is not None and (watch.user_active() or watch.user_stepped_in):
+            # The user is at work in the browser (since the wait for them ended): nothing is typed
+            # under their hands, and nothing the app types could be taken for their edits.
+            return
+        skip = sorted({part for pair in (getattr(watch, "locked", None) or {}) for part in pair if part})
+        filled = await page_prep.fill_standard_fields(browser, remaining, skip)
+    except Exception:
+        return
+    done.update(kind for kind, _label in filled)
+    if filled:
+        agent_ref["prefill_note"] = page_prep.filled_note(filled)
+        print(f"  ✍️  Filled {len(filled)} standard field(s) from your profile: "
+              + ", ".join(label for _kind, label in filled))
 
 
 async def reload_blank_page(agent, agent_ref: dict) -> None:

@@ -238,8 +238,13 @@ function QACard({
 }) {
   const { t } = useTranslation("qa");
   const [answer, setAnswer] = useState(entry.answer);
+  // What the backend has: the loaded answer, then what the last save that went through sent.
+  const [saved, setSaved] = useState(entry.answer);
   const [saving, setSaving] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const [failed, setFailed] = useState(false);
+  // The save on its way. One at a time: two at once could reach the backend in either order, and
+  // the older one landing last put the old answer back (the card then said "Unsaved" for good).
+  const onItsWay = useRef<{ value: string; done: Promise<void> } | null>(null);
   const options = (entry.options || "").split("\n").filter(Boolean);
   const origin = !entry.answer ? "needsAnswer"
     : entry.source === "user" ? "yours"
@@ -248,17 +253,41 @@ function QACard({
     : entry.source === "observed" ? "observed"
     : "fromAI";
 
+  const save = (value: string): Promise<void> => {
+    setSaving(true);
+    setFailed(false);
+    const done: Promise<void> = onUpdate(entry.id, value)
+      .then((ok) => { if (ok) setSaved(value); else setFailed(true); }, () => setFailed(true))
+      .finally(() => {
+        if (onItsWay.current?.done === done) onItsWay.current = null;
+        setSaving(false);
+      });
+    onItsWay.current = { value, done };
+    return done;
+  };
+
+  // An answer saves by itself 800 ms after the last change (each change restarts the wait); a
+  // change made while a save is on its way is saved when that one is back. After a failed save it
+  // waits for the next change or Try again, instead of failing again every 800 ms.
+  const latest = useRef({ save, answer, saved });
+  useEffect(() => { latest.current = { save, answer, saved }; });
+  useEffect(() => {
+    if (saving || failed || answer === saved) return;
+    const timer = setTimeout(() => { void latest.current.save(answer); }, 800);
+    return () => clearTimeout(timer);
+  }, [answer, saved, saving, failed]);
+  // Leaving the page (or the card leaving the list) within that wait saves the answer then, after
+  // any save still on its way.
+  useEffect(() => () => {
+    const { save: saveNow, answer: shown, saved: stored } = latest.current;
+    const pending = onItsWay.current;
+    if (shown === (pending ? pending.value : stored)) return;
+    void (pending ? pending.done.then(() => saveNow(shown)) : saveNow(shown));
+  }, []);
+
   const handleChange = (val: string) => {
     setAnswer(val);
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(async () => {
-      setSaving(true);
-      try {
-        await onUpdate(entry.id, val);
-      } finally {
-        setSaving(false);
-      }
-    }, 800);
+    setFailed(false);
   };
 
   return (
@@ -312,6 +341,12 @@ function QACard({
           {entry.source_domain && <span>{entry.source_domain}</span>}
           {saving && <span className="text-primary">{t("card.saving")}</span>}
           {!saving && answer !== entry.answer && <span className="text-primary">{t("card.unsaved")}</span>}
+          {failed && !saving && (
+            <button type="button" onClick={(e) => { e.stopPropagation(); void save(answer); }}
+              className="btn-secondary !px-2 !py-0.5 !text-[10px]">
+              Try again
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-1">
           <button

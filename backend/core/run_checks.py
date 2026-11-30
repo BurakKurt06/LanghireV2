@@ -32,6 +32,41 @@ SITE_NEEDS: tuple[tuple[str, str, str], ...] = (
 )
 MAX_QUESTIONS = 12
 
+# Facts about the user that no default may assume (Antigravity's review and Codex, 2026-11-23): each
+# (the Default answers line that covers it, the question). Asked once, before the first run, unless the
+# user answered it already or wrote their own line for it on the Q&A page.
+PERSONAL_FACTS: tuple[tuple[str, str], ...] = (
+    ("other_special", "Have you ever been convicted of a crime (a felony or a misdemeanor)? If yes, what should "
+                      "applications say?"),
+    ("other_special", "Do you hold a security clearance? If yes, which one, and is it active?"),
+    ("other_special", "Have you served in the military, or worked for a government or a government regulator? "
+                      "If yes, where and when?"),
+    ("other_special", "Have you ever been dismissed by an employer, or disciplined by an employer, a school or a "
+                      "professional body? If yes, what should applications say?"),
+    ("non_compete", "Are you bound by a non-compete or any other restrictive agreement with a current or former "
+                    "employer? If yes, what does it cover?"),
+)
+
+
+def personal_questions(queued: list[dict], store=None, settings: dict | None = None) -> list[dict]:
+    """The PERSONAL_FACTS nothing answers yet, in start_questions' shape (none when nothing is queued)."""
+    if not queued:
+        return []
+    own_lines = (settings or {}).get("default_answers")
+    own_lines = own_lines if isinstance(own_lines, dict) else {}
+    asked = []
+    for line, question in PERSONAL_FACTS:
+        if str(own_lines.get(line) or "").strip():
+            continue
+        try:
+            if store is not None and store.qa_user_answer(question):
+                continue
+        except Exception:
+            pass
+        asked.append({"question": question, "section": "About you", "options": [], "field_type": "text",
+                      "jobs": len(queued), "why": "a fact about you that is never assumed; asked once"})
+    return asked
+
 
 def _host(url: str) -> str:
     try:

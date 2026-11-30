@@ -58,6 +58,36 @@ def _path():
     return get_data_dir() / "inbox.json"
 
 
+# When the app's own Gmail reading last found Gmail signed out while the browser's cookies still looked
+# signed in (Google ended the session: a password change, a sign-out elsewhere, a long pause). Settings
+# and Start then say "not signed in" until a newer sign-in is made (user, 2026-11-23).
+def _session_path():
+    return get_data_dir() / "gmail_session.json"
+
+
+def note_gmail_session(signed_in: bool) -> None:
+    """What the reader just saw. Written only when it changes."""
+    try:
+        path = _session_path()
+        now = path.read_text(encoding="utf-8") if path.is_file() else ""
+        known = json.loads(now).get("signed_out_at") if now else None
+        if signed_in and known:
+            path.unlink(missing_ok=True)
+        elif not signed_in and not known:
+            path.write_text(json.dumps({"signed_out_at": time.time()}), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def gmail_signed_out_at() -> float | None:
+    """When the reader last found Gmail signed out (None when it didn't, or read it fine since)."""
+    try:
+        value = json.loads(_session_path().read_text(encoding="utf-8")).get("signed_out_at")
+        return float(value) if value else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def load() -> dict:
     try:
         data = json.loads(_path().read_text(encoding="utf-8"))
@@ -226,7 +256,10 @@ async def read_gmail(since: datetime, known_ids: set[str], browser_kwargs: dict)
             expected = f"before:{before.strftime('%Y/%m/%d')}" if before else f"after:{since.strftime('%Y/%m/%d')}"
             listing = await _poll(await browser.get_current_page(), _LIST_JS, expected)
             if listing.get("signedOut"):
+                note_gmail_session(False)
                 return [], "Gmail isn't signed in. Sign in to Gmail in Settings → Accounts, then check again.", False
+            if listing.get("ready"):
+                note_gmail_session(True)
             if not listing.get("ready"):
                 return (emails, "", False) if emails else ([], "Gmail didn't load in time. Try again.", False)
             rows = listing.get("rows", [])
@@ -402,7 +435,10 @@ async def find_verification(kind: str, allowed_domains: set[str], since: datetim
             await browser.navigate_to(url)
             listing = await _poll(await browser.get_current_page(), _LIST_JS, f"after:{int(since.timestamp())}")
             if listing.get("signedOut"):
+                note_gmail_session(False)
                 return {"error": "Gmail isn't signed in (Settings -> Accounts & email)."}
+            if listing.get("ready"):
+                note_gmail_session(True)
             # Gmail lists the newest first. Only the few newest emails of this short window (since the
             # application began) that look like a verification are opened: a site's email often names
             # the employer only in its text, and comes from an address nobody could list in advance.
@@ -506,7 +542,10 @@ async def find_confirmation(allowed_domains: set[str], since: datetime, browser_
             await browser.navigate_to(url)
             listing = await _poll(await browser.get_current_page(), _LIST_JS, f"after:{int(since.timestamp())}")
             if listing.get("signedOut"):
+                note_gmail_session(False)
                 return {"error": "Gmail isn't signed in (Settings -> Accounts & email)."}
+            if listing.get("ready"):
+                note_gmail_session(True)
             for row in listing.get("rows", [])[:MAX_VERIFICATION_EMAILS]:
                 sender = (row.get("sender_email") or "").split("@")[-1]
                 if not row.get("id") or row["id"] in checked:

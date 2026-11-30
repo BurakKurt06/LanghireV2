@@ -290,9 +290,11 @@ def test_the_application_browsers_rule_script_keeps_gmail_and_private_addresses_
     """
     blocked = ["mail.google.com", "MAIL.GOOGLE.COM.", "gmail.com", "inbox.google.com", "x.mail.google.com",
                "10.0.0.5", "192.168.1.1", "172.16.0.9", "169.254.169.254", "127.0.0.1", "[::1]", "2130706433",
-               "0x7f000001", "intranet", "printer.local", "nas.internal", "localhost"]
+               "0x7f000001", "intranet", "printer.local", "nas.internal", "localhost",
+               # Google's account pages too (2026-11-23): agent browsers are signed in to Google.
+               "myaccount.google.com", "passwords.google.com", "takeout.google.com", "MYACCOUNT.GOOGLE.COM."]
     direct = ["acme.wd5.myworkdayjobs.com", "career4.successfactors.com", "job-boards.greenhouse.io",
-              "accounts.google.com", "www.google.com", "8.8.8.8", "notgmail.com", "mail.google.com.example.org"]
+              "accounts.google.com", "docs.google.com", "drive.google.com", "www.google.com", "8.8.8.8", "notgmail.com", "mail.google.com.example.org"]
 
     def run(script, hosts):
         program = (helpers + "vm.runInContext(" + json.dumps(script) + ", ctx);"

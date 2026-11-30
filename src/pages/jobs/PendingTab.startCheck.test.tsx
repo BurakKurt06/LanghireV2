@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import PendingTab from "./PendingTab";
 import {
@@ -84,7 +84,11 @@ describe("PendingTab: before a run starts", () => {
     mockAnswer.mockClear();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Unmount here, before the global afterEach clears the mocks: leaving the page saves typed
+    // answers, and that save's calls would otherwise land in the next test.
+    cleanup();
+    await new Promise((done) => setTimeout(done, 0));
     vi.unstubAllGlobals();
   });
 
@@ -147,12 +151,15 @@ describe("PendingTab: before a run starts", () => {
     await pressStart(user);
     const dialog = await screen.findByRole("dialog", { name: "Before you walk away" });
     expect(within(dialog).getByText(/2 of these jobs: tal.net sites ask every applicant/)).toBeInTheDocument();
-    const save = within(dialog).getByRole("button", { name: "Save answers and start" });
-    expect(save).toBeDisabled();                                 // nothing typed yet
+    // One Start, no Save button: the answer saves by itself.
+    expect(within(dialog).queryByRole("button", { name: /Save/ })).not.toBeInTheDocument();
     await user.type(within(dialog).getByLabelText(SCHOOL), "Springfield High School, US High School Diploma");
-    await user.click(save);
+    expect(mockAnswer).not.toHaveBeenCalled();                   // never while typing
+    await user.click(within(dialog).getByRole("button", { name: "Start" }));
     await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
     expect(mockAnswer).toHaveBeenCalledWith(SCHOOL, "Springfield High School, US High School Diploma");
+    expect(mockAnswer).toHaveBeenCalledTimes(1);                 // leaving the field saved it; Start didn't send it again
+    expect(mockAnswer.mock.invocationCallOrder[0]).toBeLessThan(mockStart.mock.invocationCallOrder[0]);
   });
 
   it("can start without answering", async () => {
@@ -160,9 +167,61 @@ describe("PendingTab: before a run starts", () => {
       { question: SCHOOL, section: "", options: [], field_type: "text", jobs: 1, why: "this site asked it in an earlier run" }] } as never);
     const user = userEvent.setup();
     await pressStart(user);
-    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Start without answering" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Start" }));
     await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
     expect(mockAnswer).not.toHaveBeenCalled();
+  });
+
+  it("an answer saved when its field loses focus stays saved when the user then cancels", async () => {
+    mockCheck.mockResolvedValue({ ok: true, jobs: 2, problems: [], questions: [
+      { question: SCHOOL, section: "", options: [], field_type: "text", jobs: 2, why: "these sites ask every applicant" }] } as never);
+    const user = userEvent.setup();
+    await pressStart(user);
+    const dialog = await screen.findByRole("dialog", { name: "Before you walk away" });
+    await user.type(within(dialog).getByLabelText(SCHOOL), "Springfield High School");
+    await user.tab();
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledWith(SCHOOL, "Springfield High School"));
+    await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent(/^Saved/));
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockStart).not.toHaveBeenCalled();
+    expect(mockAnswer).toHaveBeenCalledTimes(1);                 // nothing undone, nothing sent twice
+  });
+
+  it("Start saves an answer typed but not saved yet before the run starts", async () => {
+    mockCheck.mockResolvedValue({ ok: true, jobs: 2, problems: [], questions: [
+      { question: SCHOOL, section: "", options: [], field_type: "text", jobs: 2, why: "these sites ask every applicant" }] } as never);
+    const user = userEvent.setup();
+    await pressStart(user);
+    const dialog = await screen.findByRole("dialog", { name: "Before you walk away" });
+    fireEvent.change(within(dialog).getByLabelText(SCHOOL), { target: { value: "Springfield High School" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start" }));   // the focus is still in the field
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
+    expect(mockAnswer).toHaveBeenCalledWith(SCHOOL, "Springfield High School");
+    expect(mockAnswer.mock.invocationCallOrder[0]).toBeLessThan(mockStart.mock.invocationCallOrder[0]);
+  });
+
+  it("Start doesn't start when an answer can't be saved, keeps it, and starts once Try again saved it", async () => {
+    mockCheck.mockResolvedValue({ ok: true, jobs: 2, problems: [], questions: [
+      { question: SCHOOL, section: "", options: [], field_type: "text", jobs: 2, why: "these sites ask every applicant" }] } as never);
+    mockAnswer.mockRejectedValueOnce(new Error("API Error 500"));
+    const user = userEvent.setup();
+    await pressStart(user);
+    const dialog = await screen.findByRole("dialog", { name: "Before you walk away" });
+    fireEvent.change(within(dialog).getByLabelText(SCHOOL), { target: { value: "Springfield High School" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Couldn't save your answer");
+    expect(mockAnswer).toHaveBeenCalledWith(SCHOOL, "Springfield High School");
+    expect(mockStart).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(SCHOOL)).toHaveValue("Springfield High School");   // never lost
+
+    await user.click(within(dialog).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument());
+    expect(mockAnswer).toHaveBeenLastCalledWith(SCHOOL, "Springfield High School");
+    expect(mockStart).not.toHaveBeenCalled();                    // Try again only saves
+    await user.click(within(dialog).getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
   });
 
   it("starts as before when the check itself can't be made", async () => {
@@ -185,8 +244,10 @@ describe("PendingTab: before a run starts", () => {
     const panel = await screen.findByRole("region", { name: "Questions your jobs are waiting on" });
     expect(within(panel).getByText("2 jobs wait on this")).toBeInTheDocument();
     expect(within(panel).queryByText("Only one job asks this")).not.toBeInTheDocument();     // that one is on its own card
+    expect(within(panel).queryByRole("button", { name: "Answer for all" })).not.toBeInTheDocument();   // saves by itself
     await user.type(within(panel).getByLabelText("What is your notice period in weeks?"), "2 weeks");
-    await user.click(within(panel).getByRole("button", { name: "Answer for all" }));
+    expect(mockAnswer).not.toHaveBeenCalled();                   // never while typing
+    await user.tab();                                            // leaving the field saves it
     await waitFor(() => expect(mockAnswer).toHaveBeenCalledWith("What is your notice period in weeks?", "2 weeks"));
     expect(await screen.findByText("Saved. 2 jobs are ready to apply again.")).toBeInTheDocument();
   });

@@ -142,7 +142,7 @@ def _stop_operations_and_browsers():
     time.sleep(2)
     _kill_browser_processes()
 
-app = FastAPI(title="LangHireV2 Backend", version="1.3.5", lifespan=lifespan)
+app = FastAPI(title="LangHireV2 Backend", version="1.3.7", lifespan=lifespan)
 
 
 # ── Auth token (generated per-session, written to data dir for frontend) ──
@@ -684,7 +684,7 @@ async def health():
     all_ok = db_ok and chromium_ok and llm_configured
     return {
         "status": "ok" if all_ok else "degraded",
-        "version": "1.3.5",
+        "version": "1.3.7",
         "frozen": getattr(sys, 'frozen', False),
         "checks": {
             "database": db_ok,
@@ -1896,7 +1896,9 @@ async def check_before_start(body: dict):
         llm_ready=_llm_ready(llm), provider=str(llm.get("provider") or ""), settings=load_runtime_settings(),
         profile=profile, resume_ok=bool(resume and Path(resume).is_file()),
         gmail_signed_in=bool((auth.get("gmail") or {}).get("logged_in"))))
-    questions = run_checks.start_questions(queued, jobs, _get_memory_store(), profile)
+    store = _get_memory_store()
+    questions = (run_checks.start_questions(queued, jobs, store, profile)
+                 + run_checks.personal_questions(queued, store, load_runtime_settings()))
     return {"ok": not problems, "problems": problems, "questions": questions, "jobs": len(queued)}
 
 
@@ -2746,7 +2748,7 @@ async def auth_status():
         None,
     )
 
-    result = {"linkedin": {"logged_in": False}, "gmail": {"logged_in": False},
+    result = {"linkedin": {"logged_in": False}, "gmail": {"logged_in": _gmail_signed_in(profile_dir)},
               "login_window_open": _login_process is not None and _login_process.poll() is None}
 
     if cookies_db is None:
@@ -2766,18 +2768,25 @@ async def auth_status():
                 )
                 li_count = cursor.fetchone()[0]
                 result["linkedin"]["logged_in"] = li_count > 0
-
-                cursor.execute(
-                    "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%google.com' AND name IN ('SID', 'SSID', 'HSID')"
-                )
-                gmail_count = cursor.fetchone()[0]
-                result["gmail"]["logged_in"] = gmail_count >= 2
             finally:
                 conn.close()
     except Exception as e:
         _log.warning(f"Cookie check failed: {e}")
-
     return result
+
+
+def _gmail_signed_in(profile_dir: str) -> bool:
+    """Gmail's sign-in in the agents' profile: its cookies there (not expired), unless the app's own Gmail
+    reading found Gmail signed out after that sign-in was made. Google can end a session while its
+    cookies stay (a password change, a sign-out elsewhere): the card and Start then said "signed in"
+    and verification codes quietly failed. A newer sign-in counts again at once."""
+    from core import inbox
+    from core.shared_config import google_sign_in_since
+    since = google_sign_in_since(profile_dir)
+    if since is None:
+        return False
+    signed_out = inbox.gmail_signed_out_at()
+    return signed_out is None or since > signed_out
 
 
 _login_running = False

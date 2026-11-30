@@ -63,7 +63,7 @@ def test_every_default_has_an_answer_and_the_users_edit_wins():
 def test_the_standing_answers_the_user_asked_for():
     text = {r["id"]: r["answer"] for r in da.answers({})}
     assert text["how_heard"].startswith("The company's own careers website") and "Never LinkedIn" in text["how_heard"]
-    for ident in ("referred", "worked_here", "applied_before", "relatives", "non_compete", "other_special"):
+    for ident in ("referred", "worked_here", "applied_before", "relatives"):
         assert text[ident] == "No."
     assert text["consent_required"] == "Agree." and text["marketing"].startswith("Opt out")
     assert "Summer 2027" in text["start_date"] and "June 2027" in text["start_date"]
@@ -72,9 +72,41 @@ def test_the_standing_answers_the_user_asked_for():
     assert "Never invent" in text["anything_else"]
 
 
+@pytest.mark.parametrize("ident", ["non_compete", "other_special"])
+def test_personal_facts_are_never_assumed(ident):
+    """Antigravity's review and Codex (2026-11-23): "No" to a criminal record, a security clearance,
+    government or military service, discipline or a non-compete, just because the profile is silent,
+    is a statement in the user's name that may be false. Only the user's own answer counts: Start asks
+    it once, and a required question with no answer is asked, an optional one left blank."""
+    row = next(r for r in da.answers({}) if r["id"] == ident)
+    assert row["answer"] != "No." and row["answer"].startswith("Not assumed")
+    assert "ask_for_answers" in row["answer"] and "left blank" in row["answer"]
+    assert "Never 'No' just because nothing says otherwise" in row["answer"]
+    # The user's own line still wins: someone for whom "No" is true may say so once.
+    edited = da.with_edit({}, ident, "No.")
+    assert next(r for r in da.answers({"default_answers": edited}) if r["id"] == ident)["answer"] == "No."
+
+
+def test_the_personal_facts_row_names_them_and_company_ones_stay_ordinary():
+    rows = {r["id"]: r for r in da.answers({})}
+    for fact in ("criminal record", "security clearance", "military service", "discipline"):
+        assert fact in rows["other_special"]["question"]
+    assert "conflict of interest" in rows["relatives"]["question"] and rows["relatives"]["answer"] == "No."
+
+
+def test_a_human_completion_declaration_is_agreed_to_like_any_certification():
+    """The user (2026-11-23): "a human is completing this application" is ticked, signed or initialled like
+    any other declaration, so the job doesn't wait for them (it waited for them for part of that day)."""
+    certify = next(r["answer"] for r in da.answers({}) if r["id"] == "certify")
+    assert certify.startswith("Agree: tick the box, type my full name")
+    assert "to confirm a human is completing this application" in certify and "not a CAPTCHA" in certify
+    assert "NEEDS YOU" not in certify and "never tick" not in certify
+
+
 def test_the_prompt_lists_every_default_and_the_salary_numbers():
     block = da.prompt_block({}, {"salary_expectation": {"min": 20, "max": 30, "period": "hourly"}})
     assert block.startswith("DEFAULT ANSWERS") and "never ask the user about these" in block
+    assert "unless the answer itself says to ask" in block
     for row in da.answers({}):
         assert row["answer"] in block
     assert "41,600 to 62,400" in block

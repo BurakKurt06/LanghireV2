@@ -1,11 +1,11 @@
 {
   "title": "Candidate Profile",
-  "subtitle": "Your personal information used for job applications",
-  "save": "Save Profile",
-  "saved": "Saved",
+  "subtitle": "Your personal information used for job applications. Changes are saved as you make them.",
+  "saving": "Saving…",
+  "allSaved": "All changes saved",
   "loadError": "Couldn't load your profile, so it can't be changed right now (saving could replace it with blanks).",
   "retry": "Try again",
-  "saveError": "Failed to save profile. Please try again.",
+  "saveError": "Couldn't save your latest profile changes. They're still on this page.",
   "country": {
     "title": "Country",
     "label": "Your Country",

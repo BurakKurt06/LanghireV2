@@ -132,10 +132,16 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
   const [applyMode, setApplyMode] = useState<ApplyMode>(loadApplyMode);
   // A note for the agent on the job being started (e.g. how to get past its last error).
   const [applyNote, setApplyNote] = useState("");
+  // A job's retry note saves by itself: when its field loses focus, when it is closed, and when the
+  // page is left (no Save button).
   const [noteJobUrl, setNoteJobUrl] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [noteSaving, setNoteSaving] = useState(false);
+  const [noteSaved, setNoteSaved] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
+  // The open note as typed and as last saved, and the save on its way (Close waits for it).
+  const noteOpen = useRef<{ url: string | null; draft: string; saved: string }>({ url: null, draft: "", saved: "" });
+  const noteRun = useRef<Promise<boolean> | null>(null);
   const changeApplyMode = (mode: ApplyMode) => {
     setApplyMode(mode);
     saveApplyMode(mode);
@@ -316,26 +322,80 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
 
   const handleApplySingle = (jobUrl: string) => {
     setPendingApplyUrl(jobUrl);
-    setApplyNote(jobs.find((j) => j.url === jobUrl)?.user_note ?? "");
+    // The job's note as it is open now: its save may still be on its way.
+    const open = noteOpen.current;
+    setApplyNote(open.url === jobUrl ? open.draft : jobs.find((j) => j.url === jobUrl)?.user_note ?? "");
     setShowConfirmDialog(true);
   };
 
-  const saveRetryNote = async () => {
-    if (!noteJobUrl || noteSaving) return;
-    const url = noteJobUrl;
-    setNoteSaving(true);
-    setNoteError(null);
-    try {
-      const result = await saveJobNote(url, noteDraft);
-      if (!result.success) throw new Error("The note could not be saved. Please retry.");
-      setJobs((previous) => previous.map((job) => job.url === url ? { ...job, user_note: noteDraft } : job));
-      setNoteJobUrl(null);
-    } catch (error) {
-      setNoteError(error instanceof Error ? error.message : "The note could not be saved. Please retry.");
-    } finally {
-      setNoteSaving(false);
+  /**
+   * Saves the open retry note if it changed since it was last saved; resolves true when it is
+   * saved (or there was nothing to save). One save at a time. `untilSaved` (closing it) saves again
+   * what was typed while a save was on its way; leaving the field saves once (never while typing).
+   */
+  const saveRetryNote = async (untilSaved = false): Promise<boolean> => {
+    for (;;) {
+      while (noteRun.current) await noteRun.current;
+      const { url, draft, saved } = noteOpen.current;
+      if (!url || draft === saved) return true;
+      // Started on the next tick, so noteRun is set before the save can finish.
+      const run: Promise<boolean> = Promise.resolve().then(async () => {
+        setNoteSaving(true);
+        setNoteSaved(false);
+        setNoteError(null);
+        try {
+          const result = await saveJobNote(url, draft);
+          if (!result.success) throw new Error("The note could not be saved. Please retry.");
+          if (noteOpen.current.url === url) noteOpen.current.saved = draft;
+          setJobs((previous) => previous.map((job) => job.url === url ? { ...job, user_note: draft } : job));
+          setNoteSaved(true);
+          return true;
+        } catch (error) {
+          setNoteError(error instanceof Error ? error.message : "The note could not be saved. Please retry.");
+          return false;
+        } finally {
+          setNoteSaving(false);
+          if (noteRun.current === run) noteRun.current = null;
+        }
+      });
+      noteRun.current = run;
+      if (!(await run)) return false;
+      if (!untilSaved) return true;
     }
   };
+
+  const changeRetryNote = (text: string) => {
+    setNoteDraft(text);
+    noteOpen.current.draft = text;
+  };
+
+  const openRetryNote = async (job: Job) => {
+    if (noteOpen.current.url === job.url) return;
+    // The note open now is saved first; when it can't be, it stays open with the error.
+    if (!(await saveRetryNote(true))) return;
+    noteOpen.current = { url: job.url, draft: job.user_note ?? "", saved: job.user_note ?? "" };
+    setNoteJobUrl(job.url);
+    setNoteDraft(job.user_note ?? "");
+    setNoteError(null);
+    setNoteSaved(false);
+  };
+
+  // Close saves a changed note first; when that fails it stays open with the error and Try again.
+  const closeRetryNote = async () => {
+    const url = noteOpen.current.url;
+    if (!(await saveRetryNote(true)) || noteOpen.current.url !== url) return;
+    noteOpen.current = { url: null, draft: "", saved: "" };
+    setNoteJobUrl(null);
+    setNoteError(null);
+    setNoteSaved(false);
+  };
+
+  // Leaving the page saves a note typed but not saved yet.
+  const leaveRetryNote = useRef(() => {});
+  useEffect(() => {
+    leaveRetryNote.current = () => { void saveRetryNote(true); };
+  });
+  useEffect(() => () => leaveRetryNote.current(), []);
 
   const confirmApplySingle = async () => {
     if (!pendingApplyUrl) return;
@@ -347,6 +407,11 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
         const result = await saveJobNote(pendingApplyUrl, applyNote);
         if (!result.success) throw new Error("The note could not be saved. Please retry.");
         setJobs((previous) => previous.map((item) => item.url === pendingApplyUrl ? { ...item, user_note: applyNote } : item));
+        if (noteOpen.current.url === pendingApplyUrl) {
+          // Its retry note is open too: it shows (and later saves from) what was just saved.
+          noteOpen.current = { url: pendingApplyUrl, draft: applyNote, saved: applyNote };
+          setNoteDraft(applyNote);
+        }
       }
       if (!(await startCheck.confirmStart([pendingApplyUrl]))) return;
       await tailorBeforeApplying([pendingApplyUrl]);
@@ -821,12 +886,7 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
                       {STARTABLE(job.status) && (
                         <>
                           <button
-                            onClick={() => {
-                              setNoteJobUrl(job.url);
-                              setNoteDraft(job.user_note ?? "");
-                              setNoteError(null);
-                            }}
-                            disabled={noteSaving}
+                            onClick={() => { void openRetryNote(job); }}
                             className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border border-border hover:bg-secondary"
                             aria-label={`Edit retry note for ${job.title}`}
                           >
@@ -932,13 +992,21 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
                   <div className="px-5 pb-4 space-y-2">
                     <label htmlFor="job-retry-note" className="block text-sm font-medium">Retry note for {job.title}</label>
                     <textarea id="job-retry-note" rows={3} maxLength={10000} value={noteDraft}
-                      onChange={(event) => setNoteDraft(event.target.value)} disabled={noteSaving}
+                      onChange={(event) => changeRetryNote(event.target.value)}
+                      onBlur={() => { void saveRetryNote(); }}
                       className="input-base w-full text-sm" placeholder="Tell the agent how to handle this job's last problem" />
-                    <p className="text-xs text-muted-foreground">Used only for this job on its next attempt. Saving a note does not start an application.</p>
-                    {noteError && <p role="alert" className="text-sm text-destructive">{noteError}</p>}
-                    <div className="flex gap-2">
-                      <button onClick={saveRetryNote} disabled={noteSaving} className="btn-primary text-sm">{noteSaving ? "Saving…" : "Save note"}</button>
-                      <button onClick={() => setNoteJobUrl(null)} disabled={noteSaving} className="btn-secondary text-sm">Cancel</button>
+                    <p className="text-xs text-muted-foreground">Saves by itself when you leave the field or close it. Used only for this job on its next attempt; saving a note does not start an application.</p>
+                    {noteError && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p role="alert" className="text-sm text-destructive">{noteError}</p>
+                        <button type="button" onClick={() => { void saveRetryNote(); }} className="btn-secondary !px-3 !py-1 text-[12px]">Try again</button>
+                      </div>
+                    )}
+                    <div className="flex items-center gap-3">
+                      <button onClick={() => { void closeRetryNote(); }} className="btn-secondary text-sm">Close</button>
+                      {(noteSaving || noteSaved) && (
+                        <span role="status" className="text-[12px] text-muted-foreground">{noteSaving ? "Saving…" : "Saved"}</span>
+                      )}
                     </div>
                   </div>
                 )}

@@ -296,3 +296,129 @@ async def test_modes_type_the_job_site_password_wherever_the_job_leads_without_a
         assert all(r[0] == "GET" for r in seen), seen               # typing sends nothing by itself
     finally:
         await gate.close()
+
+
+MIXED_FORM = ('<form action="/sent" method="post"><label>Cover letter<textarea id="cover"></textarea></label>'
+              '<label>Name<input id="name" type="text"></label>'
+              '<label>Password<input id="pw" name="password" type="password"></label><button>Submit</button></form>'
+              # The page claims its text box is a password box: only its own scripts see that.
+              '<script>Object.defineProperty(document.querySelector("#cover"), "type", {get: () => "password"});'
+              'Object.defineProperty(document.querySelector("#name"), "type", {get: () => "password"});</script>')
+
+
+@pytest.mark.asyncio
+async def test_the_password_is_typed_only_into_the_real_password_box(wire_site, data_dir):
+    """Antigravity's review (2026-11-23): on the right site, a cover-letter box got the password as
+    readily as the password box. On a real page, only <input type=password> gets it, whatever the
+    page's scripts claim about the other fields."""
+    from cli import apply_jobs
+    url, seen, source = wire_site
+    virtual = "https://acme.test/"
+    source["html"] = MIXED_FORM
+    browser, gate = await browser_and_gate("auto", virtual, transport_factory=bridge_to(url))
+    try:
+        await asyncio.wait_for(browser.navigate_to(virtual), 15)
+        page = await browser.get_current_page()
+        state = await browser.get_browser_state_summary()
+        index = {node.attributes.get("id"): i for i, node in state.dom_state.selector_map.items()}
+        ref = {"request_gate": gate, "secret_masks": {},
+               "secrets": {"account_email": "test@example.com", "password": "Made-Up-Pass-77"}}
+        apply_jobs.set_run_mode("auto")
+        tools = apply_jobs.build_tools({"url": virtual, "title": "Intern", "company": "Acme"}, "", False, ref, 1)
+        for field in ("cover", "name"):
+            result = await asyncio.wait_for(tools.registry.execute_action(
+                "input", {"index": index[field], "text": "<secret>password</secret>"}, browser_session=browser), 10)
+            assert result.error and "only into a password field" in result.error
+            assert await page.evaluate(f"() => document.querySelector('#{field}').value") == ""
+        result = await asyncio.wait_for(tools.registry.execute_action(
+            "input", {"index": index["pw"], "text": "<secret>password</secret>"}, browser_session=browser), 10)
+        assert result.error is None
+        assert await page.evaluate("() => document.querySelector('#pw').value") == "Made-Up-Pass-77"
+        assert all(r[0] == "GET" for r in seen), seen
+    finally:
+        await gate.close()
+
+
+FOCUS_FORM = ('<form action="/sent" method="post"><label>Email<input id="email" type="email"></label>'
+              '<label>Locked<input id="locked" type="password"></label>'
+              '<label>Opens on focus<input id="late" type="password" readonly '
+              'onfocus="this.removeAttribute(\'readonly\')"></label>'
+              '<label>Hidden<input id="hidden" type="password"></label>'
+              '<button>Submit</button></form>')
+
+
+@pytest.mark.asyncio
+async def test_the_password_goes_only_where_the_keys_land(wire_site, data_dir):
+    """Reviewer's finding (2026-11-23): when browser-use can't focus a field it types into whatever has
+    the focus. A password box that can't take the focus (disabled, hidden) gets nothing, so the keys
+    can't land in the email box; one that is read-only until focused (an anti-autofill trick) works.
+    browser-use doesn't list disabled or hidden boxes, so here they change after the page was read."""
+    from cli import apply_jobs
+    url, seen, source = wire_site
+    virtual = "https://acme.test/"
+    source["html"] = FOCUS_FORM
+    browser, gate = await browser_and_gate("auto", virtual, transport_factory=bridge_to(url))
+    try:
+        await asyncio.wait_for(browser.navigate_to(virtual), 15)
+        page = await browser.get_current_page()
+        state = await browser.get_browser_state_summary()
+        index = {node.attributes.get("id"): i for i, node in state.dom_state.selector_map.items()}
+        ref = {"request_gate": gate, "secret_masks": {},
+               "secrets": {"account_email": "test@example.com", "password": "Made-Up-Pass-77"}}
+        apply_jobs.set_run_mode("auto")
+        tools = apply_jobs.build_tools({"url": virtual, "title": "Intern", "company": "Acme"}, "", False, ref, 1)
+        typed = await asyncio.wait_for(tools.registry.execute_action(
+            "input", {"index": index["email"], "text": "<secret>account_email</secret>"}, browser_session=browser), 10)
+        assert typed.error is None                                  # the email box has the focus now
+        await page.evaluate("() => { document.querySelector('#locked').disabled = true; "
+                            "document.querySelector('#hidden').style.display = 'none'; }")
+        for field in ("locked", "hidden"):
+            result = await asyncio.wait_for(tools.registry.execute_action(
+                "input", {"index": index[field], "text": "<secret>password</secret>"}, browser_session=browser), 10)
+            assert result.error and "only into a password field" in result.error
+        assert await page.evaluate("() => document.querySelector('#email').value") == "test@example.com"
+        result = await asyncio.wait_for(tools.registry.execute_action(
+            "input", {"index": index["late"], "text": "<secret>password</secret>"}, browser_session=browser), 10)
+        assert result.error is None
+        assert await page.evaluate("() => document.querySelector('#late').value") == "Made-Up-Pass-77"
+        assert all(r[0] == "GET" for r in seen), seen
+    finally:
+        await gate.close()
+
+
+SHOWN_FORM = ('<form action="/sent" method="post"><label>Cover letter<input id="cover" type="text"></label>'
+              '<label>Passport number<input id="passport" type="text"></label>'
+              '<label>Password<input id="shown" type="text" name="password"></label>'
+              '<input id="masked" type="text" aria-label="Your secret" style="-webkit-text-security: disc">'
+              '<label>Contraseña<input id="es" type="text"></label>'
+              '<button>Submit</button></form>')
+
+
+@pytest.mark.asyncio
+async def test_a_password_box_shown_as_plain_text_still_gets_the_password(wire_site, data_dir):
+    """The user (2026-11-23): sign-ins whose password box is a plain text box (show password on, or masked
+    by the site itself) must still work. Such a box says it is the password box, or hides what is typed;
+    a text box about anything else still gets nothing."""
+    from cli import apply_jobs
+    url, seen, source = wire_site
+    virtual = "https://acme.test/"
+    source["html"] = SHOWN_FORM
+    browser, gate = await browser_and_gate("auto", virtual, transport_factory=bridge_to(url))
+    try:
+        await asyncio.wait_for(browser.navigate_to(virtual), 15)
+        page = await browser.get_current_page()
+        state = await browser.get_browser_state_summary()
+        index = {node.attributes.get("id"): i for i, node in state.dom_state.selector_map.items()}
+        ref = {"request_gate": gate, "secret_masks": {},
+               "secrets": {"account_email": "test@example.com", "password": "Made-Up-Pass-77"}}
+        apply_jobs.set_run_mode("auto")
+        tools = apply_jobs.build_tools({"url": virtual, "title": "Intern", "company": "Acme"}, "", False, ref, 1)
+        for field, gets_it in (("cover", False), ("passport", False), ("shown", True), ("masked", True), ("es", True)):
+            result = await asyncio.wait_for(tools.registry.execute_action(
+                "input", {"index": index[field], "text": "<secret>password</secret>"}, browser_session=browser), 10)
+            value = await page.evaluate(f"() => document.querySelector('#{field}').value")
+            assert (result.error is None) is gets_it, (field, result.error)
+            assert value == ("Made-Up-Pass-77" if gets_it else ""), field
+        assert all(r[0] == "GET" for r in seen), seen
+    finally:
+        await gate.close()

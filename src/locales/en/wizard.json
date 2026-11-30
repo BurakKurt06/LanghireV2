@@ -37,7 +37,7 @@
       "nextHint": "Click \"Next\" to review your auto-filled profile.",
       "tryAgain": "Try again"
     },
-    "prerequisite": "Save your AI provider (Step 1) and resume path above first.",
+    "prerequisite": "Set up your AI provider (Step 1) and resume path above first.",
     "prerequisiteLabel": "To auto-fill:"
   },
   "profileStep": {

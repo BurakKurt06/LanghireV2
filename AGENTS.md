@@ -66,7 +66,13 @@ correctly and submits the application."). These are the current ones:
   Required consent/certifications are agreed to, optional marketing declined. Ask only for a long
   essay with nothing usable, a required salary when none is set, or a fact with no basis at all
   (e.g. the school before university); Start asks such known questions once, before the run, and
-  an answer is never asked again (user, 2026-11-16). Smart guesses fill in whatever follows from
+  an answer is never asked again (user, 2026-11-16); before a run waits on a question, the agent is
+  shown the user's closest saved answers and uses one it is at least 95% sure answers it (user,
+  2026-11-29). Personal facts (criminal record, security
+  clearance, government/military service, discipline, a non-compete) are never assumed, not even
+  "No": the user's own answer only (Start asks them once; run_checks.PERSONAL_FACTS). A declaration
+  that "a human is completing this application" is agreed to like any certification, so the job
+  doesn't wait (user, 2026-11-23). Smart guesses fill in whatever follows from
   the resume/profile/saved answers (formats, years of experience, list names), each saved on the
   Q&A page with what it was worked out from. Dates may be completed from known ones (missing day
   -> the 15th; only a year -> June 15, May 15 for a graduation); never invent experience, skills,
@@ -88,13 +94,18 @@ correctly and submits the application."). These are the current ones:
 - **Accounts**: wherever the job's link leads, sign in or create the account with the ONE
   "Password for job sites" from Settings; a site that rejects it for its rules gets characters
   added to the END (that version is saved for the site and listed in Settings). Verification
-  codes/links come from Gmail through the app's own reader only.
+  codes/links come from Gmail through the app's own reader only. The password is typed only into the
+  site's password box (`<input type=password>`, or a text box that says it is one or hides what is
+  typed), never a cover letter or other text box (user, 2026-11-23). Gmail shows as signed out once
+  the app's own reading finds Google ended the session, until a newer sign-in.
 - **The user steps in**: any click/typing/page change the agent didn't make stops the agent at
   once; it waits until the user is idle (about 25 s) or Resume, continues from the user's page and
   keeps every field the user changed. The user's own edits always win over the agent's answers.
 - **Instructions for the AI** come before built-in rules and default answers, unless one would
   clearly break the application or a protection; the conflict is noted in the job's log.
-- **Protections that stay**: the agent never opens Gmail; account details go only to sites the
+- **Protections that stay**: the agent never opens Gmail (agent browsers keep the Google sign-in for
+  "Sign in with Google" and CAPTCHAs, but Google's account, password, payment, export, photo and
+  contact pages are out of their reach; user, 2026-11-23); account details go only to sites the
   job's link led to (never Gmail, job boards, private or local addresses); Trial never presses the
   final Submit; a possibly-sent application is never submitted twice automatically; tests never
   touch real accounts, never read Gmail and never send real applications.
@@ -105,10 +116,22 @@ correctly and submits the application."). These are the current ones:
 - **Collection**: Quick (default; about one AI request per results page) and Detailed (one
   per job). Built-in boards may make any public HTTPS GET; every write is refused; private
   addresses and Gmail are always blocked. Imported plugins keep exact-host limits.
+- **No Save buttons** (user, 2026-11-22: "auto save everything"): forms (Settings, Profile) save
+  800 ms after the last change and when the page is left; typed answers and notes save when their
+  field is left (never while typing), choices at once; a status line and Try again instead of a
+  button. Actions stay buttons (Start, Retry, Reset, Continue in the run panel, Save this search).
 - Notes-driven AI matching. Jobs below the minimum pay aren't collected; with a minimum set,
   jobs without pay need a higher match (halfway from the bar to 10).
 - AI calls are costly (with the ChatGPT sign-in provider each AI step counts toward the plan's
-  usage limits): avoid extra AI calls.
+  usage limits): avoid extra AI calls. Before each AI step, code (core/page_prep.py) waits while
+  the page shows a loading indicator or keeps changing (at most 10 s; an indicator that never goes
+  away is waited for once per site per run), and types the profile's name, email, phone, street,
+  city, ZIP and LinkedIn into the form's empty, visible fields with exactly those labels (only on a
+  page with a name field; the first of each kind; nothing under a reference / emergency-contact /
+  job-alert heading, no hidden trap, nothing that doesn't fit the field; never on a page with a
+  password box, no email on a sign-in/sign-up page, never on a site the job's link didn't lead to,
+  never while the user is at work in the browser or into a field they changed); the AI is told
+  which fields are done (user, 2026-11-29).
 
 ## Setup
 

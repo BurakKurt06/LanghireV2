@@ -1157,6 +1157,20 @@ def test_the_prompt_never_invites_writing_the_password_down(run, monkeypatch):
     assert "Never write <secret> tags" in task
 
 
+def test_personal_facts_are_never_assumed(run):
+    """Antigravity's review and Codex (2026-11-23): a clearance the resume doesn't show used to be 'No'
+    and a non-compete was never asked."""
+    _, kwargs, _ = run()
+    task = kwargs["task"]
+    assert "clearance or tool the resume doesn't show is 'No'" not in task
+    assert "A PERSONAL FACT (a criminal record, a security clearance" in task and "neither 'Yes' nor 'No'" in task
+    assert "a PERSONAL FACT (see step 3) that the user hasn't answered" in task
+    assert "non-compete agreements, background checks" not in task          # no longer "never ask"
+    # A declaration that a human is completing the application is ticked again (the user, 2026-11-23).
+    assert "Never tick, sign or initial a declaration" not in task
+    assert "NEEDS YOU: a declaration that I filled this in myself" not in task
+
+
 def test_the_agent_is_never_sent_to_gmail(run):
     _, kwargs, _ = run()
     task = kwargs["task"]

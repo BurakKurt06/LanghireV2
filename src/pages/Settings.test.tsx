@@ -23,6 +23,7 @@ import {
 import { SECRET_MASK } from "../lib/secrets";
 import { setTelemetryEnabled } from "../lib/analytics";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import packageJson from "../../package.json";
 
 // jsdom in this config does not provide a working localStorage; polyfill it.
 function installLocalStorage() {
@@ -91,6 +92,9 @@ afterEach(async () => {
   cleanup();
   await new Promise((done) => setTimeout(done, 0));
 });
+
+/** Lets the saves that came back (mock promises) finish, with the clock under control. */
+const settle = () => act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
 
 const mockGetSettings = vi.mocked(getSettings);
 const mockSaveSettings = vi.mocked(saveSettings);
@@ -193,7 +197,7 @@ describe("SettingsPage", () => {
     expect(within(select).getByRole("option", { name: "Google Chrome" })).toBeInTheDocument();
 
     await user.selectOptions(select, "msedge");
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
+    // Saved by itself, 800 ms after the change (there is no Save button any more, 11-22).
     await waitFor(() =>
       expect(mockSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ browser: "msedge" })),
     );
@@ -204,18 +208,28 @@ describe("SettingsPage", () => {
     renderSettings("app");  // Decision 2: the browser choice lives in App & browser
     await user.selectOptions(await screen.findByLabelText("Browser the agent uses"), "custom");
     await user.type(screen.getByPlaceholderText(/browser\.exe/), "D:/Opera/opera.exe");
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
+    // The last save: typing slower than the 800 ms wait (a slow machine) saves a part in between.
     await waitFor(() =>
-      expect(mockSaveSettings).toHaveBeenCalledWith(
+      expect(mockSaveSettings.mock.lastCall?.[0]).toEqual(
         expect.objectContaining({ browser: "custom", browser_path: "D:/Opera/opera.exe" }),
       ),
     );
   });
 
-  it("shows a loading spinner before settings load", () => {
-    renderSettings();
-    // Save Settings button is not rendered while loading.
-    expect(screen.queryByRole("button", { name: /Save Settings/ })).not.toBeInTheDocument();
+  it("shows a loading spinner before settings load: no save status and nothing saved meanwhile", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      mockGetSettings.mockReturnValue(new Promise(() => {}) as never);   // still loading
+      renderSettings();
+      // Nothing can be saved over settings that aren't there yet.
+      expect(screen.queryByRole("status", { name: "Save status" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Save Settings/ })).not.toBeInTheDocument();
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(screen.queryByRole("status", { name: "Save status" })).not.toBeInTheDocument();
+      expect(mockSaveSettings).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("loads and renders the settings values", async () => {
@@ -242,7 +256,6 @@ describe("SettingsPage", () => {
     expect(select).toHaveValue("1");
     expect([...(select as HTMLSelectElement).options].map((o) => o.value)).toEqual(["1", "2", "3", "4"]);
     await user.selectOptions(select, "3");
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
     await waitFor(() =>
       expect(mockSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ parallel_jobs: 3 })),
     );
@@ -253,7 +266,8 @@ describe("SettingsPage", () => {
     renderSettings();
     await screen.findByDisplayValue("/home/me/resume.pdf");
 
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
+    // One change saves the whole page: the fields that weren't touched keep their loaded values.
+    await user.selectOptions(screen.getByLabelText("Jobs at the same time"), "2");
 
     await waitFor(() =>
       expect(mockSaveSettings).toHaveBeenCalledWith(
@@ -263,11 +277,35 @@ describe("SettingsPage", () => {
           sensitive_data: { email: "me@example.com", password: "secret" },
           max_failures: 8,
           telemetry_enabled: true,
+          parallel_jobs: 2,
         }),
       ),
     );
-    // Button text flips to "Saved".
-    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    // The status line, where the Save Settings button was, says it's saved.
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved"));
+  });
+
+  it("has no Save button: the status line says Saving… from a change until its save is back", async () => {
+    // The user's request (11-22): "I don't want to have to press a save button".
+    const user = userEvent.setup();
+    let arrive = () => {};
+    mockSaveSettings.mockImplementationOnce(() => new Promise((done) => {
+      arrive = () => done({ success: true } as never);
+    }));
+    renderSettings("applications");
+    const select = await screen.findByLabelText("Jobs at the same time");
+    const status = screen.getByRole("status", { name: "Save status" });
+    expect(status).toHaveTextContent("All changes saved");
+    expect(screen.queryByRole("button", { name: /Save Settings|^Saved$/ })).not.toBeInTheDocument();
+
+    await user.selectOptions(select, "2");
+    expect(status).toHaveTextContent("Saving…");                    // waiting for the autosave
+    await waitFor(() => expect(mockSaveSettings).toHaveBeenCalled());
+    expect(status).toHaveTextContent("Saving…");                    // the save is on its way
+    await act(async () => { arrive(); });
+    await waitFor(() => expect(status).toHaveTextContent("All changes saved"));
+    expect(mockSaveSettings.mock.lastCall![0].parallel_jobs).toBe(2);
   });
 
   it("shows an error banner when saving fails", async () => {
@@ -276,8 +314,26 @@ describe("SettingsPage", () => {
     renderSettings();
     await screen.findByDisplayValue("/home/me/resume.pdf");
 
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
+    await user.selectOptions(screen.getByLabelText("Jobs at the same time"), "2");
     expect(await screen.findByText("Failed to save settings. Please try again.")).toBeInTheDocument();
+    // The status line no longer says everything is saved, and the change is still on the page.
+    expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("Not saved");
+    expect(screen.getByLabelText("Jobs at the same time")).toHaveValue("2");
+  });
+
+  it("a failed save offers Try again, which saves the same changes again", async () => {
+    mockSaveSettings.mockRejectedValueOnce(new Error("synthetic save failure"));
+    const user = userEvent.setup();
+    renderSettings("applications");
+    await user.selectOptions(await screen.findByLabelText("Jobs at the same time"), "3");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Failed to save settings. Please try again.");
+    const failedSaves = mockSaveSettings.mock.calls.length;
+    await user.click(within(alert).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mockSaveSettings.mock.calls.length).toBeGreaterThan(failedSaves));
+    expect(mockSaveSettings.mock.lastCall![0].parallel_jobs).toBe(3);
+    await waitFor(() => expect(screen.queryByText("Failed to save settings. Please try again.")).not.toBeInTheDocument());
+    expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved");
   });
 
   it("toggles telemetry and updates the analytics module", async () => {
@@ -445,8 +501,8 @@ describe("SettingsPage", () => {
       expect(findSwitch("Solve CAPTCHAs with 2Captcha")).not.toBeChecked();
       await user.type(screen.getByLabelText("2Captcha API key"), "made-up-key");
       expect(findSwitch("Solve CAPTCHAs with 2Captcha")).toBeChecked();
-      await user.click(screen.getByRole("button", { name: /Save Settings/ }));
-      await waitFor(() => expect(mockSaveSettings).toHaveBeenCalledWith(
+      // Saved by itself (the last save: a slow machine may save a part of the key in between).
+      await waitFor(() => expect(mockSaveSettings.mock.lastCall?.[0]).toEqual(
         expect.objectContaining({ captcha_api_key: "made-up-key", captcha_solver_enabled: true })));
     });
 
@@ -456,10 +512,9 @@ describe("SettingsPage", () => {
       await screen.findByDisplayValue("/home/me/resume.pdf");
 
       await user.click(findSwitch("Job board collection"));
-      // Edits are kept while switching categories; one Save saves them all.
+      // Edits are kept while switching categories; the autosave saves them all.
       await user.click(screen.getByRole("button", { name: "sections.app" }));  // Decision 2: App & browser
       await user.click(findSwitch("Stealth mode"));
-      await user.click(screen.getByRole("button", { name: /Save Settings/ }));
 
       // The last save (an autosave may come between the steps on a slow machine).
       await waitFor(() => expect(mockSaveSettings.mock.lastCall?.[0].stealth_enabled).toBe(true));
@@ -512,7 +567,6 @@ describe("SettingsPage", () => {
       renderSettings("applications");  // Decision 2: the CAPTCHA group moved to Applications
       await screen.findByDisplayValue("/home/me/resume.pdf");
       await user.type(screen.getByLabelText("2Captcha API key"), "abc123");
-      await user.click(screen.getByRole("button", { name: /Save Settings/ }));
 
       // The last save, not a count: a step slower than the 800 ms autosave wait (the Windows CI
       // runner) saves in between, so how many saves there are depends on the machine.
@@ -520,8 +574,6 @@ describe("SettingsPage", () => {
       expect(mockSaveSettings.mock.lastCall![0].captcha_solver_enabled).toBe(true);
 
       await user.click(findSwitch("Solve CAPTCHAs with 2Captcha"));
-      // The button reads "Saved" for a few seconds after the first save.
-      await user.click(screen.getByRole("button", { name: /Saved|Save Settings/ }));
       await waitFor(() => expect(mockSaveSettings.mock.lastCall?.[0].captcha_solver_enabled).toBe(false));
       expect(mockSaveSettings.mock.lastCall![0].captcha_api_key).toBe("abc123");
     });
@@ -556,9 +608,8 @@ describe("SettingsPage", () => {
     await user.click(screen.getByRole("button", { name: "+ Add document" }));
     await user.type(screen.getByRole("textbox", { name: "Document name" }), "Transcript");
     await user.type(screen.getByRole("textbox", { name: "Document file" }), "C:/docs/transcript.pdf");
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
     await waitFor(() =>
-      expect(mockSaveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      expect(mockSaveSettings.mock.lastCall?.[0]).toEqual(expect.objectContaining({
         fit_check_enabled: false,
         cover_letter_boxes: true,
         other_documents: [{ label: "Transcript", path: "C:/docs/transcript.pdf" }],
@@ -573,10 +624,16 @@ describe("SettingsPage", () => {
     mockGetSettings.mockRejectedValueOnce(new Error("boom"));
     renderSettings();
     expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load your settings");
-    expect(screen.queryByRole("button", { name: /Save Settings/ })).not.toBeInTheDocument();
+    // No save status (nothing is being saved) and no field to change.
+    expect(screen.queryByRole("status", { name: "Save status" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Jobs at the same time")).not.toBeInTheDocument();
+    await new Promise((done) => setTimeout(done, 1000));        // longer than the autosave wait
     expect(mockSaveSettings).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("button", { name: /Save Settings/ })).toBeInTheDocument();
+    expect(await screen.findByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved");
+    expect(screen.getByLabelText("Jobs at the same time")).toBeVisible();
+    await new Promise((done) => setTimeout(done, 1000));
+    expect(mockSaveSettings).not.toHaveBeenCalled();             // loading them again saves nothing
   });
 
   it("a change saves by itself: 'Jobs at the same time' set to 4 without pressing Save Settings", async () => {
@@ -610,14 +667,32 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("heading", { name: "Logs" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Send feedback" })).toBeVisible();
     await waitFor(() => expect(getRunsWithLogs).toHaveBeenCalledWith(50));
-    expect(screen.queryByRole("button", { name: /Save Settings/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Save status" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Browser the agent uses")).not.toBeInTheDocument();   // nothing that could save defaults
+    expect(mockSaveSettings).not.toHaveBeenCalled();
   });
 
   it("a failed plugin list alone still shows the settings", async () => {
     mockGetPlugins.mockRejectedValueOnce(new Error("boom"));
     renderSettings();
-    expect(await screen.findByRole("button", { name: /Save Settings/ })).toBeInTheDocument();
+    expect(await screen.findByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved");
+    expect(screen.getByDisplayValue("/home/me/resume.pdf")).toBeVisible();
+  });
+
+  it("App & browser shows the app's version, the one in package.json", async () => {
+    // The user's request (11-22): the version number under App & browser.
+    renderSettings("app");
+    const panel = await screen.findByRole("region", { name: "sections.app" });
+    expect(within(panel).getByRole("heading", { name: "About" })).toBeVisible();
+    expect(within(panel).getByText(`LangHireV2 version ${packageJson.version}`)).toBeVisible();
+    expect(packageJson.version).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it("the version stays when the settings can't be read (it doesn't need them)", async () => {
+    mockGetSettings.mockRejectedValue(new Error("boom"));
+    renderSettings("app");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load your settings");
+    expect(screen.getByText(`LangHireV2 version ${packageJson.version}`)).toBeVisible();
   });
 
   it("lists the job sites where the app has an account, merged with their lengthened passwords, and can forget one", async () => {
@@ -708,7 +783,7 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
     const user = userEvent.setup();
     vi.mocked(getRunsWithLogs).mockClear();
     renderSettings("applications");
-    await screen.findByRole("button", { name: /Save Settings/ });
+    await screen.findByRole("status", { name: "Save status" });
     expect(screen.queryByRole("heading", { name: "Logs" })).not.toBeInTheDocument();
     expect(getRunsWithLogs).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "sections.app" }));
@@ -717,18 +792,20 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
     await waitFor(() => expect(getRunsWithLogs).toHaveBeenCalledWith(50));
   });
 
-  it("opens the AI model by default (and for an unknown link); it saves as you change it, without Save Settings", async () => {
+  it("opens the AI model by default (and for an unknown link); its form saves itself, without the page's save status", async () => {
     renderSettings("nonsense");
     expect(await screen.findByRole("heading", { name: "sections.aiModel" })).toBeVisible();
     expect(screen.getByTestId("llm-settings-form")).toBeVisible();
+    // The AI model form shows its own saving; the page's status line (the other categories) isn't there.
+    expect(screen.queryByRole("status", { name: "Save status" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Save Settings/ })).not.toBeInTheDocument();
   });
 
   it("Job search edits the profile's search fields and saves only those (review R05: one atomic PATCH)", async () => {
     // Every PATCH holds only Settings' own fields and the last one all the edits. How many PATCHes
     // there are depends on the machine: a step slower than the 800 ms autosave wait (the Windows CI
-    // runner, 11-22) saves what was there, and Save Settings the rest. The count is pinned, with the
-    // clock under control, in "every profile edit restarts the autosave wait".
+    // runner, 11-22) saves what was there, and the next autosave the rest. The count is pinned, with
+    // the clock under control, in "every profile edit restarts the autosave wait".
     const user = userEvent.setup();
     renderSettings("job-search");
     expect(await screen.findByText("Backend Engineer")).toBeVisible();
@@ -737,7 +814,6 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
     await user.type(screen.getByPlaceholderText("targetJobTitles.placeholder"), "Data Analyst{Enter}");
     await user.selectOptions(screen.getByLabelText("searchArea.radius"), "50");
     await user.click(screen.getByRole("checkbox", { name: "Part-time" }));
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
     await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0].job_search?.job_types).toEqual(["part_time"]));
     for (const [sent] of mockSaveProfile.mock.calls) {
       // Only Settings' own profile fields: the backend keeps everything else as saved now.
@@ -816,18 +892,51 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
       { timeout: 3000 });
   });
 
-  it("Save Settings doesn't send the same settings again a moment later", async () => {
+  it("one change is one save: the same settings aren't sent again later", async () => {
+    // Replaces "Save Settings doesn't send the same settings again a moment later" (the button
+    // is gone, 11-22): with only the autosave left, a saved change isn't sent a second time.
     renderSettings("job-search");
     await screen.findByText("Backend Engineer");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       fireEvent.click(screen.getByRole("switch", { name: "Job board collection" }));
-      act(() => { vi.advanceTimersByTime(300); });
-      fireEvent.click(screen.getByRole("button", { name: /Save Settings/ }));
-      await act(async () => { await Promise.resolve(); });
+      await act(async () => { vi.advanceTimersByTime(799); });
+      expect(mockSaveSettings).not.toHaveBeenCalled();
+      await act(async () => { vi.advanceTimersByTime(1); });
+      await settle();
       expect(mockSaveSettings).toHaveBeenCalledTimes(1);
-      await act(async () => { vi.advanceTimersByTime(2000); });
-      expect(mockSaveSettings).toHaveBeenCalledTimes(1);   // the autosave that was waiting is cancelled
+      expect(mockSaveSettings.mock.calls[0][0].job_collection_enabled).toBe(false);
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(mockSaveSettings).toHaveBeenCalledTimes(1);   // nothing sent again once it was saved
+      expect(mockSaveProfile).not.toHaveBeenCalled();      // no profile field changed
+      expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Try again during the autosave wait saves once: the waiting autosave is cancelled", async () => {
+    // What "Save Settings doesn't send the same settings again" checked, for the button that's left.
+    mockSaveSettings.mockRejectedValueOnce(new Error("synthetic save failure"));
+    renderSettings("job-search");
+    await screen.findByText("Backend Engineer");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByRole("switch", { name: "Job board collection" }));
+      await act(async () => { vi.advanceTimersByTime(800); });
+      await settle();
+      expect(mockSaveSettings).toHaveBeenCalledTimes(1);   // the failed save
+      const retry = within(screen.getByRole("alert")).getByRole("button", { name: "Try again" });
+      fireEvent.click(screen.getByRole("switch", { name: "Stealth mode", hidden: true }));   // a change, then at once
+      fireEvent.click(retry);
+      await settle();
+      expect(mockSaveSettings).toHaveBeenCalledTimes(2);
+      expect(mockSaveSettings.mock.calls[1][0]).toEqual(expect.objectContaining({
+        job_collection_enabled: false, stealth_enabled: true,
+      }));
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(mockSaveSettings).toHaveBeenCalledTimes(2);   // the autosave that was waiting is cancelled
     } finally {
       vi.useRealTimers();
     }
@@ -857,8 +966,10 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
     const user = userEvent.setup();
     renderSettings("job-search");
     await screen.findByText("Backend Engineer");
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
+    await user.click(screen.getByRole("switch", { name: "Job board collection" }));   // a settings change only
     await waitFor(() => expect(mockSaveSettings).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved"));
     expect(mockSaveProfile).not.toHaveBeenCalled();
   });
 
@@ -868,11 +979,11 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
     const notes = await screen.findByRole("textbox", { name: "notes.title" });
     expect(notes).toHaveValue("Use Apply with resume first.");
     await user.type(notes, " Then check every field.");
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
-    await waitFor(() => expect(mockSaveProfile).toHaveBeenCalledWith(expect.objectContaining({
+    // Saved by itself (the last PATCH: a slow machine may save a part of the text in between).
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0]).toEqual(expect.objectContaining({
       notes: "Use Apply with resume first. Then check every field.",
     })));
-    expect(mockSaveProfile.mock.calls[0][0]).not.toHaveProperty("name");
+    for (const [sent] of mockSaveProfile.mock.calls) expect(sent).not.toHaveProperty("name");
   });
 
   it("a profile that couldn't be read hides its fields and is never written; the settings still save", async () => {
@@ -882,8 +993,11 @@ describe("Settings categories (reorganization, user-approved 11-01)", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("loadError");
     expect(screen.queryByPlaceholderText("targetJobTitles.placeholder")).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText("example.com")).toBeVisible();      // blocked domains are settings
-    await user.click(screen.getByRole("button", { name: /Save Settings/ }));
-    await waitFor(() => expect(mockSaveSettings).toHaveBeenCalled());
+    await user.type(screen.getByPlaceholderText("example.com"), "blocked.example{Enter}");
+    await waitFor(() => expect(mockSaveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ blocked_domains: ["spam.com", "blocked.example"] })));
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved"));
     expect(mockSaveProfile).not.toHaveBeenCalled();
   });
 

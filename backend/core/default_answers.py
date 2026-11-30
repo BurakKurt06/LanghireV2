@@ -2,7 +2,9 @@
 
 The user's rule (2026-11): if the profile and notes don't mention something special, the
 answer is the ordinary one; whoever has something unusual to declare puts it in the profile.
-The agent never asks the user these. Each default is one editable line, shown in one place in
+The agent never asks the user these. Except (2026-11-23): personal facts no default can know (a
+criminal record, a clearance, government or military service, discipline, a non-compete) are
+never assumed. Each default is one editable line, shown in one place in
 the app (Q&A → Default answers); the user's own saved answers and edits always win over them.
 
 Stored in settings.json under "default_answers" as {id: the user's text}: only what the user
@@ -10,8 +12,43 @@ changed, so a default improved in a later version reaches everyone who kept it.
 """
 from __future__ import annotations
 
+import re
+
 HOURS_PER_YEAR = 2080      # 40 hours a week
+
+# Questions about a PERSONAL FACT (the non_compete and other_special lines): only the user's own answer
+# counts, so an answer the agent recorded for one in an earlier run is never shown to it again.
+_PERSONAL_FACT = re.compile(
+    # a criminal record
+    r"convict|criminal|felon|misdemean|\b(been|were|was|ever) arrested|arrest record|\bguilty\b|\bpled\b"
+    r"|no contest|nolo contendere|charged with|\bcrimes?\b|\bDU[IW]\b|\bDWI\b|\boffen[cs]es?\b"
+    # a security clearance
+    r"|(?<!customs )(?<!medical )(?<!tax )clearance|\bTS/SCI\b|top secret|\bsecret\b.{0,20}\b(clearance|level)"
+    r"|public trust"
+    # government or military service
+    r"|armed forces|military service|served in the military|active duty|national guard|\breserves\b"
+    r"|\bmilitary\?|in the military|government official|public official|public office|politically exposed"
+    r"|(federal|state|local|u\.?s\.?) government|government (employee|employment|entity|agency|regulator)"
+    r"|federal employee|state-owned|regulatory (authority|body)"
+    # discipline or dismissal
+    r"|\b(you|you've)\b.{0,25}\bbeen (dismissed|disciplined|fired|terminated|let go|discharged|suspended"
+    r"|debarred|sanctioned)|\bwere you (ever )?(dismissed|disciplined|fired|terminated|let go)"
+    r"|\byour (employment|contract|position|job)\b.{0,30}\bterminated|(?<![-\w])disciplinary (action|hearing|proceeding)"
+    r"|asked to (resign|leave)|separated from employment|involuntar\w* (separat|terminat)"
+    r"|licen[cs]e\w* (\w+ )?(suspended|revoked)|suspended or revoked|\bdebarred\b"
+    # a non-compete or similar agreement
+    r"|non-?compete|non-?solicit|restrictive (covenant|agreement)|agreements? .{0,60}\brestrict", re.I)
+
+
+def is_personal_fact(question: str) -> bool:
+    """The question asks about a fact no default may assume (a criminal record, a security clearance,
+    government or military service, discipline or dismissal, a non-compete)."""
+    return bool(_PERSONAL_FACT.search(question or ""))
 MONTHS_PER_YEAR = 12
+
+NOT_ASSUMED = ("Not assumed: my own answer (Start asks it once, before my first run, and keeps it on the Q&A "
+               "page). With none, a required question goes to ask_for_answers and an optional one is left blank. "
+               "Never 'No' just because nothing says otherwise.")
 
 # (id, the kind of question as the app shows it, the default answer)
 DEFAULTS: tuple[tuple[str, str, str], ...] = (
@@ -33,13 +70,16 @@ DEFAULTS: tuple[tuple[str, str, str], ...] = (
     ("referred", "Were you referred by an employee? / Do you have a reference at this company?", "No."),
     ("worked_here", "Have you worked for this company (or its affiliates) before?", "No."),
     ("applied_before", "Have you applied to this company before?", "No."),
-    ("relatives", "Do you have relatives or know anyone who works here?", "No."),
-    ("non_compete", "Are you bound by a non-compete or any other restrictive agreement?", "No."),
-    ("other_special",
-     "Any other \"do you have / are you / have you ever\" question about something unusual that the profile and "
-     "notes don't mention (criminal record, conflict of interest, government or military service, security "
-     "clearance, discipline, ...)",
+    ("relatives", "Do you have relatives or know anyone who works here? Any conflict of interest with this company?",
      "No."),
+    # Facts about the user that no default can know (Antigravity's review and Codex, 2026-11-23): "No"
+    # because nothing says otherwise could be false in the user's name. Start asks them once
+    # (run_checks.PERSONAL_FACTS); the user's own answer, or their own line here, is what counts.
+    ("non_compete", "Are you bound by a non-compete or any other restrictive agreement?", NOT_ASSUMED),
+    ("other_special",
+     "Personal facts the profile and notes don't mention: a criminal record, a security clearance, government "
+     "or military service, discipline or dismissal",
+     NOT_ASSUMED),
     ("certify", "Certifications and declarations that the application is true, complete and accurate",
      "Agree: tick the box, type my full name where it asks for a signature, or my initials where it asks for "
      "initials (also \"to confirm a human is completing this application\": a declaration, not a CAPTCHA). The "
@@ -171,6 +211,6 @@ def prompt_block(settings: dict | None, profile: dict | None) -> str:
     lines = "\n".join(f"- {row['question']}: {row['answer']}" for row in answers(settings))
     mine = initials((profile or {}).get("name"))
     return ("DEFAULT ANSWERS (the ordinary answer applies whenever the profile, the notes and the saved answers "
-            "don't say otherwise; never ask the user about these):\n"
+            "don't say otherwise; never ask the user about these, unless the answer itself says to ask):\n"
             f"{lines}\n{salary_lines((profile or {}).get('salary_expectation'))}"
             + (f"\nINITIALS (where a form asks for initials): {mine}" if mine else ""))

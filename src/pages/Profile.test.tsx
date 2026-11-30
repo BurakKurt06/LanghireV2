@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import Profile from "./Profile";
 import { getProfile, patchProfile, getCountries, getSettings, saveSettings } from "../lib/api";
@@ -71,6 +71,25 @@ const sampleProfile: Partial<CandidateProfile> = {
   languages: ["English"],
 };
 
+// Profile fields Settings edits: Profile never sends them (the backend keeps what is saved).
+const SETTINGS_FIELDS = ["target_job_titles", "target_locations", "search_area", "job_search", "notes"];
+
+// Unmount here, before the global afterEach clears the mocks: leaving the page saves pending
+// edits, and that save's calls would otherwise land in the next test.
+afterEach(async () => {
+  cleanup();
+  await new Promise((done) => setTimeout(done, 0));
+});
+
+/** A save that stays on its way until the test lets it arrive. */
+function holdNextSave() {
+  const held = { arrive: () => {} };
+  mockSaveProfile.mockImplementationOnce(() => new Promise((done) => {
+    held.arrive = () => done({ success: true } as never);
+  }));
+  return held;
+}
+
 describe("Profile page", () => {
   beforeEach(() => {
     mockGetProfile.mockResolvedValue(sampleProfile as CandidateProfile);
@@ -114,14 +133,14 @@ describe("Profile page", () => {
 
   it("shows a loading spinner before data resolves, then renders the form", async () => {
     render(<Profile />);
-    // The save button (a stable form landmark) is not present while loading.
-    expect(screen.queryByRole("button", { name: "save" })).not.toBeInTheDocument();
+    // The save status (a stable form landmark) is not present while loading.
+    expect(screen.queryByText("allSaved")).not.toBeInTheDocument();
 
     await waitFor(() => expect(mockGetProfile).toHaveBeenCalled());
-    expect(await screen.findByRole("button", { name: "save" })).toBeInTheDocument();
+    expect(await screen.findByText("allSaved")).toBeInTheDocument();
   });
 
-  it("edits and saves screening answers", async () => {
+  it("edits screening answers, saved by themselves", async () => {
     mockGetProfile.mockResolvedValue({ ...sampleProfile, screening: { gpa: "3.2" } } as CandidateProfile);
     const user = userEvent.setup();
     render(<Profile />);
@@ -129,9 +148,8 @@ describe("Profile page", () => {
     const gpa = screen.getByDisplayValue("3.2");
     await user.clear(gpa);
     await user.type(gpa, "3.6");
-    await user.click(screen.getByRole("button", { name: "save" }));
     await waitFor(() =>
-      expect(mockSaveProfile).toHaveBeenCalledWith(
+      expect(mockSaveProfile.mock.lastCall?.[0]).toEqual(
         expect.objectContaining({ screening: expect.objectContaining({ gpa: "3.6", start_date: "" }) }),
       ),
     );
@@ -175,34 +193,31 @@ describe("Profile page", () => {
 
   it("populates the country dropdown from getCountries and reflects the selection", async () => {
     render(<Profile />);
-    await screen.findByRole("button", { name: "save" });
+    await screen.findByText("allSaved");
 
     const countrySelect = screen.getByDisplayValue("🇺🇸 United States") as HTMLSelectElement;
     expect(countrySelect.value).toBe("US");
     expect(within(countrySelect).getByRole("option", { name: /Germany/ })).toBeInTheDocument();
   });
 
-  it("edits a field and saves, calling saveProfile with the updated payload", async () => {
+  it("an edited field saves by itself, with the updated payload (there is no Save button)", async () => {
     const user = userEvent.setup();
     render(<Profile />);
     await screen.findByDisplayValue("Ada Lovelace");
+    expect(screen.queryByRole("button", { name: "save" })).not.toBeInTheDocument();
 
     const nameInput = screen.getByDisplayValue("Ada Lovelace");
     await user.clear(nameInput);
     await user.type(nameInput, "Grace Hopper");
 
-    await user.click(screen.getByRole("button", { name: "save" }));
-
     await waitFor(() =>
-      expect(mockSaveProfile).toHaveBeenCalledWith(
-        expect.objectContaining({ name: "Grace Hopper" }),
-      ),
+      expect(mockSaveProfile.mock.lastCall?.[0]).toEqual(expect.objectContaining({ name: "Grace Hopper" })),
     );
-    // Success state flips the button label to the "saved" key.
-    expect(await screen.findByRole("button", { name: "saved" })).toBeInTheDocument();
+    // Once it has come back, the status line says so.
+    expect(await screen.findByText("allSaved")).toHaveAttribute("role", "status");
   });
 
-  it("adds and removes a tag, persisting the change on save", async () => {
+  it("adds and removes a tag, each change saved by itself", async () => {
     const user = userEvent.setup();
     render(<Profile />);
     await screen.findByDisplayValue("Ada Lovelace");
@@ -211,15 +226,15 @@ describe("Profile page", () => {
     const skillInput = screen.getByPlaceholderText("skills.placeholder");
     await user.type(skillInput, "TypeScript{Enter}");
     expect(await screen.findByText("TypeScript")).toBeInTheDocument();
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0].skills).toEqual(["Python", "Rust", "TypeScript"]));
 
     // Remove an existing skill ("Python") — its remove button is the sibling of the tag text.
     const pythonTag = screen.getByText("Python").closest("span")!;
     await user.click(within(pythonTag).getByRole("button"));
     await waitFor(() => expect(screen.queryByText("Python")).not.toBeInTheDocument());
 
-    await user.click(screen.getByRole("button", { name: "save" }));
     await waitFor(() => {
-      const payload = mockSaveProfile.mock.calls.at(-1)![0];
+      const payload = mockSaveProfile.mock.lastCall![0];
       expect(payload.skills).toContain("TypeScript");
       expect(payload.skills).not.toContain("Python");
     });
@@ -228,7 +243,7 @@ describe("Profile page", () => {
   it("changing country reveals country-conditional fields (Germany: notice period, nationality)", async () => {
     const user = userEvent.setup();
     render(<Profile />);
-    await screen.findByRole("button", { name: "save" });
+    await screen.findByText("allSaved");
 
     const countrySelect = screen.getByDisplayValue("🇺🇸 United States");
     await user.selectOptions(countrySelect, "DE");
@@ -242,11 +257,10 @@ describe("Profile page", () => {
   it("a new country brings its currency unless the user picked one", async () => {
     const user = userEvent.setup();
     render(<Profile />);
-    await screen.findByRole("button", { name: "save" });
+    await screen.findByText("allSaved");
     await user.selectOptions(screen.getByDisplayValue("🇺🇸 United States"), "DE");
-    await user.click(screen.getByRole("button", { name: "save" }));
-    await waitFor(() => expect(mockSaveProfile).toHaveBeenCalled());
-    const saved = mockSaveProfile.mock.calls[0][0];
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0].country).toBe("DE"));
+    const saved = mockSaveProfile.mock.lastCall![0];
     expect(saved.salary_expectation!.currency).toBe("EUR");     // was the US default: follows the country
     expect(saved.salary_expectation!.period).toBe("annual");
   });
@@ -257,24 +271,137 @@ describe("Profile page", () => {
     } as CandidateProfile);
     const user = userEvent.setup();
     render(<Profile />);
-    await screen.findByRole("button", { name: "save" });
+    await screen.findByText("allSaved");
     await user.selectOptions(screen.getByDisplayValue("🇺🇸 United States"), "DE");
-    await user.click(screen.getByRole("button", { name: "save" }));
-    await waitFor(() => expect(mockSaveProfile).toHaveBeenCalled());
-    expect(mockSaveProfile.mock.calls[0][0].salary_expectation!.currency).toBe("GBP");
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0].country).toBe("DE"));
+    expect(mockSaveProfile.mock.lastCall![0].salary_expectation!.currency).toBe("GBP");
   });
 
-  it("shows an error banner when saveProfile rejects (page stays mounted)", async () => {
+  it("a failed save shows the error with Try again, isn't sent again by itself, and Try again saves", async () => {
     mockSaveProfile.mockRejectedValueOnce(new Error("network down"));
-    const user = userEvent.setup();
     render(<Profile />);
-    await screen.findByRole("button", { name: "save" });
+    const name = await screen.findByDisplayValue("Ada Lovelace");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(name, { target: { value: "Grace Hopper" } });
+      await act(async () => { vi.advanceTimersByTime(800); });
+      await act(async () => { await Promise.resolve(); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("saveError").closest("[role=alert]")).not.toBeNull();
+      expect(screen.queryByText("allSaved")).not.toBeInTheDocument();
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);                 // not every 800 ms by itself
+      // The page stays, with what was typed.
+      expect(screen.getByDisplayValue("Grace Hopper")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "save" }));
+      fireEvent.click(screen.getByRole("button", { name: "retry" }));
+      await act(async () => { await Promise.resolve(); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(2);
+      expect(mockSaveProfile.mock.lastCall![0]).toEqual(expect.objectContaining({ name: "Grace Hopper" }));
+      expect(screen.queryByText("saveError")).not.toBeInTheDocument();
+      expect(screen.getByText("allSaved")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-    expect(await screen.findByText("saveError")).toBeInTheDocument();
-    // Form is still present.
-    expect(screen.getByDisplayValue("Ada Lovelace")).toBeInTheDocument();
+  it("every change restarts the wait: changes 500 ms apart are one save, 800 ms after the last", async () => {
+    render(<Profile />);
+    const name = await screen.findByDisplayValue("Ada Lovelace");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(name, { target: { value: "Grace" } });
+      act(() => { vi.advanceTimersByTime(500); });
+      fireEvent.click(screen.getByRole("checkbox", { name: "work.willingToRelocate" }));
+      act(() => { vi.advanceTimersByTime(500); });
+      fireEvent.change(name, { target: { value: "Grace Hopper" } });
+      expect(screen.getByText("saving")).toHaveAttribute("role", "status");
+      await act(async () => { vi.advanceTimersByTime(500); });
+      expect(mockSaveProfile).not.toHaveBeenCalled();                   // 1.5 s after the first change
+      await act(async () => { vi.advanceTimersByTime(300); });
+      await act(async () => { await Promise.resolve(); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);
+      expect(mockSaveProfile.mock.calls[0][0]).toEqual(expect.objectContaining({
+        name: "Grace Hopper", willing_to_relocate: true,
+      }));
+      expect(screen.getByText("allSaved")).toBeInTheDocument();
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);                 // and nothing more by itself
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a change made while a save is on its way is saved after it", async () => {
+    const held = holdNextSave();
+    render(<Profile />);
+    const name = await screen.findByDisplayValue("Ada Lovelace");
+    fireEvent.change(name, { target: { value: "Grace Hopper" } });
+    await waitFor(() => expect(mockSaveProfile).toHaveBeenCalled());   // the autosave, still on its way
+    expect(mockSaveProfile.mock.calls[0][0]).toEqual(expect.objectContaining({ name: "Grace Hopper", current_role: "Engineer" }));
+    expect(screen.getByText("saving")).toBeInTheDocument();
+    fireEvent.change(screen.getByDisplayValue("Engineer"), { target: { value: "Lead Engineer" } });
+    await act(async () => { held.arrive(); });
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0]).toEqual(expect.objectContaining({
+      name: "Grace Hopper", current_role: "Lead Engineer",
+    })));
+    expect(await screen.findByText("allSaved")).toBeInTheDocument();
+  });
+
+  it("leaving the page within 800 ms of a change saves it then", async () => {
+    const view = render(<Profile />);
+    const name = await screen.findByDisplayValue("Ada Lovelace");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(name, { target: { value: "Grace Hopper" } });
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(mockSaveProfile).not.toHaveBeenCalled();
+      view.unmount();                                       // another page, 300 ms after the change
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);
+      const sent = mockSaveProfile.mock.calls[0][0];
+      expect(sent).toEqual(expect.objectContaining({ name: "Grace Hopper", email: "ada@example.com" }));
+      for (const field of SETTINGS_FIELDS) expect(sent).not.toHaveProperty(field);
+      act(() => { vi.advanceTimersByTime(5000); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);     // the wait was cancelled: not twice
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaving the page while a save is on its way saves the newer change after that save", async () => {
+    const held = holdNextSave();
+    const view = render(<Profile />);
+    const name = await screen.findByDisplayValue("Ada Lovelace");
+    fireEvent.change(name, { target: { value: "Grace Hopper" } });
+    await waitFor(() => expect(mockSaveProfile).toHaveBeenCalled());   // on its way
+    fireEvent.change(screen.getByDisplayValue("Engineer"), { target: { value: "Lead Engineer" } });
+    view.unmount();
+    expect(mockSaveProfile).toHaveBeenCalledTimes(1);                   // not alongside it
+    held.arrive();
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0]).toEqual(expect.objectContaining({
+      name: "Grace Hopper", current_role: "Lead Engineer",
+    })));
+  });
+
+  it("nothing is saved when nothing changed: loading, waiting, a change undone, leaving", async () => {
+    const view = render(<Profile />);
+    const name = await screen.findByDisplayValue("Ada Lovelace");
+    expect(screen.getByText("allSaved")).toHaveAttribute("role", "status");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      act(() => { vi.advanceTimersByTime(5000); });
+      fireEvent.change(name, { target: { value: "Ada" } });
+      expect(screen.getByText("saving")).toBeInTheDocument();      // about to be saved
+      fireEvent.change(name, { target: { value: "Ada Lovelace" } });   // changed back
+      expect(screen.getByText("allSaved")).toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(5000); });
+      view.unmount();
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(mockSaveProfile).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a failed profile load offers Retry, never a form whose blanks could be saved", async () => {
@@ -283,17 +410,54 @@ describe("Profile page", () => {
     render(<Profile />);
 
     expect(await screen.findByText("loadError")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "save" })).not.toBeInTheDocument();
+    expect(screen.queryByText("personal.title")).not.toBeInTheDocument();
+    expect(screen.queryByText("allSaved")).not.toBeInTheDocument();
     expect(mockSaveProfile).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "retry" }));
     expect(await screen.findByDisplayValue("Ada Lovelace")).toBeInTheDocument();
+  });
+
+  it("a failed load never saves, even when the page is left", async () => {
+    mockGetProfile.mockRejectedValueOnce(new Error("boom"));
+    const view = render(<Profile />);
+    expect(await screen.findByText("loadError")).toBeInTheDocument();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      act(() => { vi.advanceTimersByTime(5000); });
+      view.unmount();
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(mockSaveProfile).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("after a failed load and Retry, loading saves nothing and a change saves onto the loaded profile", async () => {
+    mockGetProfile.mockRejectedValueOnce(new Error("boom"));
+    render(<Profile />);
+    fireEvent.click(await screen.findByRole("button", { name: "retry" }));
+    const role = await screen.findByDisplayValue("Engineer");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(mockSaveProfile).not.toHaveBeenCalled();                   // loading alone never saves
+      fireEvent.change(role, { target: { value: "Lead Engineer" } });
+      await act(async () => { vi.advanceTimersByTime(800); });
+      expect(mockSaveProfile).toHaveBeenCalledTimes(1);
+      // The loaded profile plus the change, never the blank defaults the page started with.
+      expect(mockSaveProfile.mock.calls[0][0]).toEqual(expect.objectContaining({
+        name: "Ada Lovelace", email: "ada@example.com", current_role: "Lead Engineer", skills: ["Python", "Rust"],
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a failed country list alone still shows the profile", async () => {
     mockGetCountries.mockRejectedValueOnce(new Error("boom"));
     render(<Profile />);
     expect(await screen.findByDisplayValue("Ada Lovelace")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "save" })).toBeInTheDocument();
+    expect(screen.getByText("allSaved")).toBeInTheDocument();
   });
 
   it("sets a field-of-study fallback (the search area is in Settings → Job search)", async () => {
@@ -301,9 +465,8 @@ describe("Profile page", () => {
     render(<Profile />);
     await screen.findByDisplayValue("Ada Lovelace");
     await user.type(screen.getByPlaceholderText("education.majorAlternativePlaceholder"), "Finance");
-    await user.click(screen.getByRole("button", { name: "save" }));
     await waitFor(() =>
-      expect(mockSaveProfile).toHaveBeenCalledWith(expect.objectContaining({
+      expect(mockSaveProfile.mock.lastCall?.[0]).toEqual(expect.objectContaining({
         education: expect.objectContaining({ major_alternative: "Finance" }),
       })),
     );
@@ -317,7 +480,7 @@ describe("Profile labels", () => {
 
   it("each field is named by its label (screen readers)", async () => {
     render(<Profile />);
-    await screen.findByRole("button", { name: "save" });
+    await screen.findByText("allSaved");
     expect(screen.getByLabelText("country.label")).toHaveValue("US");
     expect(screen.getAllByLabelText(/./).length).toBeGreaterThan(5);
   });
@@ -332,12 +495,11 @@ describe("Profile labels", () => {
     const name = await screen.findByDisplayValue("Ada Lovelace");
     await user.clear(name);
     await user.type(name, "Grace Hopper");
-    await user.click(screen.getByRole("button", { name: "save" }));
-    await waitFor(() => expect(mockSaveProfile).toHaveBeenCalledTimes(1));
-    const saved = mockSaveProfile.mock.calls[0][0];
-    expect(saved.name).toBe("Grace Hopper");
-    for (const field of ["target_job_titles", "target_locations", "search_area", "job_search", "notes"]) {
-      expect(saved).not.toHaveProperty(field);   // the backend keeps what is saved for these
+    await waitFor(() => expect(mockSaveProfile.mock.lastCall?.[0].name).toBe("Grace Hopper"));
+    for (const [saved] of mockSaveProfile.mock.calls) {
+      for (const field of SETTINGS_FIELDS) {
+        expect(saved).not.toHaveProperty(field);   // the backend keeps what is saved for these
+      }
     }
   });
 });

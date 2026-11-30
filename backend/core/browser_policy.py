@@ -221,7 +221,7 @@ def _value(result):
     return (result.get("result") or {}).get("value")
 
 
-async def evaluate(session, function, *args):
+async def evaluate(session, function, *args, await_promise: bool = False):
     # Lightweight unit-test doubles expose only a fake Page; real BrowserSession
     # always has get_or_create_cdp_session and never takes this fallback.
     if not hasattr(session, "get_or_create_cdp_session"):
@@ -230,7 +230,8 @@ async def evaluate(session, function, *args):
     cdp, context_id = await _context(session)
     expression = "(" + function + ")(..." + json.dumps(list(args)) + ")"
     result = await cdp.cdp_client.send.Runtime.evaluate(
-        params={"expression": expression, "contextId": context_id, "returnByValue": True},
+        params={"expression": expression, "contextId": context_id, "returnByValue": True,
+                "awaitPromise": bool(await_promise)},
         session_id=cdp.session_id)
     return _value(result)
 

@@ -29,7 +29,10 @@ def all_set(monkeypatch, data_dir):
     monkeypatch.setattr(main, "load_settings", lambda: {"resume_path": str(resume)})
     monkeypatch.setattr(main, "load_profile", lambda: {"name": "Ada Test", "education": {"graduation": "May 2028"}})
     monkeypatch.setattr(shared_config, "load_runtime_settings", lambda: {
-        "sensitive_data": {"email": "ada@example.com", "password": "Made-Up-Pass-77"}, "captcha_api_key": "made-up-key"})
+        "sensitive_data": {"email": "ada@example.com", "password": "Made-Up-Pass-77"}, "captcha_api_key": "made-up-key",
+        # The personal facts are answered (the user's own lines); test_start_asks_the_personal_facts_once
+        # takes these away.
+        "default_answers": {"other_special": "No.", "non_compete": "No."}})
     monkeypatch.setattr(captcha, "balance", lambda key, seconds=8: 2.5)
 
     async def signed_in():
@@ -83,6 +86,21 @@ def test_the_check_asks_what_the_queued_jobs_sites_are_known_to_need(auth_client
     assert answer["jobs"] == 3
     asked = {q["question"][:40]: q["jobs"] for q in answer["questions"]}
     assert asked == {"Your school before university (high scho": 2, "What is your notice period in weeks?": 1}
+
+
+def test_start_asks_the_personal_facts_once(auth_client, all_set):
+    """With no answer of the user's own, Start asks the personal facts after the sites' questions;
+    one answer is saved as the user's and isn't asked again (2026-11-23)."""
+    from core import run_checks
+    all_set.setattr(shared_config, "load_runtime_settings", lambda: {
+        "sensitive_data": {"email": "ada@example.com", "password": "Made-Up-Pass-77"}, "captcha_api_key": "made-up-key"})
+    jobs(**{"https://boards.example/jobs/1": {"status": "pending"}})
+    asked = [q["question"] for q in auth_client.post("/apply/check", json={}).json()["questions"]]
+    assert asked == [question for _, question in run_checks.PERSONAL_FACTS]
+    saved = auth_client.post("/jobs/questions/answer", json={"question": asked[0], "answer": "No"}).json()
+    assert saved["success"] is True
+    again = [q["question"] for q in auth_client.post("/apply/check", json={}).json()["questions"]]
+    assert again == asked[1:]
 
 
 def test_only_the_jobs_about_to_run_are_looked_at(auth_client, all_set):

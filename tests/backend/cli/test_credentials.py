@@ -37,6 +37,7 @@ class Node:
 class Session:
     cdp_client = None
     frame_url = ""
+    field = "password"   # the kind of field the action types into
 
     agent_focus_target_id = "tab-1"
 
@@ -70,6 +71,11 @@ def typing(monkeypatch, data_dir):
         return f"{parsed.scheme}://{parsed.netloc}"
 
     monkeypatch.setattr(apply_jobs, "field_origin", origin)
+
+    async def is_password_field(session, index):
+        return session.field == "password"
+
+    monkeypatch.setattr(apply_jobs, "is_password_field", is_password_field)
     agent_ref = {"secrets": {"email": "ada@example.com", "account_email": "ada.accounts@example.com",
                              "password": PASSWORD},
                  "secret_masks": {"email": "ada@example.com", "password": PASSWORD}}
@@ -81,9 +87,9 @@ def typing(monkeypatch, data_dir):
 
     tools.registry.registry.actions["input"].function = spy
 
-    def type_into(url, text, form_action=apply_jobs.NO_FORM, frame_url=""):
+    def type_into(url, text, form_action=apply_jobs.NO_FORM, frame_url="", field="password"):
         session = Session(url, form_action)
-        session.frame_url = frame_url
+        session.frame_url, session.field = frame_url, field
         return asyncio.run(tools.registry.execute_action("input", {"index": 3, "text": text},
                                                          browser_session=session,
                                                          sensitive_data=agent_ref["secret_masks"]))
@@ -192,6 +198,91 @@ def test_what_counts_as_this_employers_site(page, job, company, ok):
     """Still what the request gate's protocol tests mean by "the employer's own site" (it no longer
     decides where account details are typed)."""
     assert bool(apply_jobs.employer_site(page, job, company)) is ok
+
+
+@pytest.mark.parametrize("field", ["textarea", "text", "email", "contenteditable", "unreadable"])
+def test_the_password_goes_only_into_a_password_field(typing, field):
+    """Antigravity's review (2026-11-23): every site check passed, but nothing looked at the field
+    itself, so a mistaken or page-steered action could type the password into a cover-letter box
+    the employer's recruiters read. Only a password field gets it now; anything else, or a field
+    that can't be read, gets nothing."""
+    for text in ("<secret>password</secret>", "Cover letter. <secret>password</secret>", "password"):
+        result = typing(WORKDAY, text, form_action=WORKDAY, field=field)
+        assert result.error and "only into a password field" in result.error
+    assert typing.typed == []
+    assert typing(WORKDAY, "<secret>password</secret>", form_action=WORKDAY).error is None   # control
+    assert typing.typed == [PASSWORD]
+
+
+def test_a_sites_own_password_name_is_typed_as_that_sites_password(typing, data_dir):
+    """Reviewer's finding (2026-11-23): the model is shown the mask name of a site's own version
+    (password_<site>) and may type it; that was typed as literal text into the password box, and
+    could become the account's password. It means this page's site's password, whatever site it names."""
+    fitted = PASSWORD + "Aa1!"
+    secret_store.save_site_password(site_access.site_key(WORKDAY), fitted)
+    # The real mask name, as the agent is shown it (the second review: an underscore-only name passed
+    # this test while real names, with dots, were still typed as text).
+    typing(WORKDAY, "<secret>password</secret>", form_action=WORKDAY)
+    name = next(k for k in typing.masks if k.startswith("password_"))
+    assert name == "password_acme.wd5.myworkdayjobs.com"
+    typing.typed.clear()
+    assert typing(WORKDAY, f"<secret>{name}</secret>", form_action=WORKDAY).error is None
+    assert typing(SUCCESSFACTORS, f"<secret>{name}</secret>", form_action=SUCCESSFACTORS).error is None
+    assert typing.typed == [fitted, PASSWORD]                     # never another site's version
+    assert all("<secret>" not in t for t in typing.typed)
+    result = typing(WORKDAY, f"<secret>{name}</secret>", form_action=WORKDAY, field="textarea")
+    assert "only into a password field" in result.error            # and only into a password box
+    result = typing("https://mail.google.com/mail/u/0/", "<secret>password_x</secret>")
+    assert "Not typed" in result.error and len(typing.typed) == 2  # and never where account details don't go
+
+
+class _Page:
+    def __init__(self, typed):
+        self.typed = typed
+
+    async def evaluate(self, script):
+        assert "input[type=password]" in script
+        return "true" if self.typed else "false"
+
+
+@pytest.mark.parametrize("typed, runs", [(True, False), (False, True)])
+def test_no_script_runs_while_a_password_box_holds_the_password(data_dir, typed, runs):
+    """Reviewer's finding (2026-11-23): Full auto lets the agent run scripts, and a script could copy the
+    password box's value into the cover letter without the model ever seeing it."""
+    from core import shared_config
+    ran = []
+    shared_config.write_jobs({JOB["url"]: {"title": JOB["title"], "company": JOB["company"], "status": "applying"}})
+    apply_jobs.set_run_mode("auto")
+    tools = apply_jobs.build_tools(JOB, "", False, {"secrets": {"password": PASSWORD}, "secret_masks": {}}, 1)
+
+    async def evaluate(params, **context):
+        ran.append(params.code)
+        return apply_jobs.ActionResult(extracted_content="ran")
+
+    tools.registry.registry.actions["evaluate"].function = evaluate
+    session = Session(WORKDAY)
+
+    async def get_current_page():
+        return _Page(typed)
+
+    session.get_current_page = get_current_page
+    script = "document.querySelector('#cover').value = document.querySelector('input[type=password]').value"
+    result = asyncio.run(tools.registry.execute_action("evaluate", {"code": script}, browser_session=session))
+    assert bool(ran) is runs
+    assert (result.error is not None and "a password box on this page holds a password" in result.error) is not runs
+    if not runs:
+        # The second review: refused before the submit guard, so a script that could submit (it never
+        # ran) doesn't mark the job as possibly sent.
+        submitting = "document.forms[0].requestSubmit()"
+        result = asyncio.run(tools.registry.execute_action("evaluate", {"code": submitting}, browser_session=session))
+        assert "a password box on this page holds a password" in result.error and not ran
+        assert not shared_config.read_jobs()[JOB["url"]].get("submit_attempted_at")
+
+
+def test_the_account_email_still_goes_into_ordinary_fields(typing):
+    """Only the password needs a password field: the account's email is typed into an email box."""
+    assert typing(WORKDAY, "<secret>account_email</secret>", form_action=WORKDAY, field="email").error is None
+    assert typing.typed == ["ada.accounts@example.com"]
 
 
 def test_the_form_email_can_be_typed_anywhere(typing):

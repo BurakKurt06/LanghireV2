@@ -23,6 +23,7 @@ from . import browser_lifecycle  # noqa: F401
 # Folders prepared by build_browser_kwargs are used in place; any other folder keeps
 # browser-use's behaviour.
 _OWN_PROFILES: set[str] = set()
+_log = logging.getLogger("shared_config")
 
 
 def _profile_key(path) -> str:
@@ -244,6 +245,64 @@ def mail_profile_dir(profile_dir) -> Path:
 # What the mail reader's profile needs: the cookie store and the key that decrypts it.
 _MAIL_PROFILE_FILES = ("Local State", "Default/Preferences", "Default/Secure Preferences",
                        "Default/Network", "Default/Cookies", "Default/Cookies-journal")
+# Chromium 96+ keeps cookies in Default/Network/Cookies; older builds in Default/Cookies.
+_COOKIE_STORES = ("Default/Network/Cookies", "Default/Cookies")
+# The cookies of a Google sign-in: google.com and its country domains (google.co.uk, google.com.tr),
+# and YouTube, which carries the same account. Matched on the cookie's whole host.
+_GOOGLE_COOKIE_HOST = re.compile(r"(^|\.)(google\.[a-z]{2,3}(\.[a-z]{2})?|youtube\.com|gmail\.com)$")
+
+
+def _is_google_cookie_host(host_key: str) -> bool:
+    return bool(_GOOGLE_COOKIE_HOST.search((host_key or "").lower().lstrip(".")))
+
+
+def google_signed_in(profile_dir) -> bool:
+    """The profile holds a Google sign-in (at least two of Google's SID / HSID / SSID cookies, not expired).
+
+    Reads a copy of the cookie store, so a browser that has the profile open doesn't block it.
+    """
+    return google_sign_in_since(profile_dir) is not None
+
+
+# Chromium's cookie times: microseconds since 1601-01-01 (0 = a cookie for this browser session).
+_CHROME_EPOCH_OFFSET_S = 11644473600
+
+
+def google_sign_in_since(profile_dir) -> float | None:
+    """When the profile's Google sign-in was made (Unix time of its newest SID / HSID / SSID cookie), or
+    None when it holds none that hasn't expired. Chromium keeps expired cookies until it cleans up; an
+    unreadable cookie store counts as no sign-in."""
+    import shutil
+    import sqlite3
+    import tempfile
+    now = int((time.time() + _CHROME_EPOCH_OFFSET_S) * 1_000_000)
+    for rel in _COOKIE_STORES:
+        store = Path(profile_dir) / rel
+        if not store.is_file():
+            continue
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                copy = Path(tmp) / "Cookies"
+                shutil.copy2(store, copy)
+                journal = store.with_name(store.name + "-journal")
+                if journal.is_file():
+                    shutil.copy2(journal, copy.with_name("Cookies-journal"))
+                conn = sqlite3.connect(str(copy))
+                try:
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(cookies)")}
+                    expiry = "expires_utc" if "expires_utc" in columns else "0"
+                    made = "creation_utc" if "creation_utc" in columns else "0"
+                    rows = conn.execute(f"SELECT host_key, {expiry}, {made} FROM cookies "
+                                        "WHERE name IN ('SID', 'HSID', 'SSID')").fetchall()
+                finally:
+                    conn.close()
+        except (OSError, sqlite3.Error):
+            continue
+        live = [created for host, expires, created in rows
+                if _is_google_cookie_host(host) and (not expires or expires > now)]
+        if len(live) >= 2:
+            return max(live) / 1_000_000 - _CHROME_EPOCH_OFFSET_S if max(live) else 0.0
+    return None
 
 
 def prepare_mail_profile(settings: dict | None = None) -> Path:
@@ -251,7 +310,9 @@ def prepare_mail_profile(settings: dict | None = None) -> Path:
 
     The application agent's browser never opens Gmail; verification emails are
     read in this separate browser by app code that returns only a checked code
-    or link.
+    or link. The agents' profile keeps the Google sign-in too (the user's choice, 2026-11-23:
+    "Sign in with Google" applications and invisible CAPTCHAs need it); only Gmail's own hosts
+    are off limits to it.
     """
     import shutil
     _, base = selected_browser(settings)
@@ -1048,7 +1109,14 @@ def build_memory_context(
     # The user's own answers are facts. Answers the agent recorded on earlier
     # runs may have been guesses, so they only count when they fit the profile.
     user_answers = [(q, a) for q, a in qa_for_prompt.items() if a and q in confirmed]
-    earlier_answers = [(q, a) for q, a in qa_for_prompt.items() if a and q not in confirmed]
+    try:
+        from core.default_answers import is_personal_fact
+    except ImportError:
+        from backend.core.default_answers import is_personal_fact
+    # A personal fact (criminal record, clearance, ...) is never the agent's to answer: what it recorded
+    # for one in an earlier run (the "No." the old defaults gave) isn't shown again (2026-11-23).
+    earlier_answers = [(q, a) for q, a in qa_for_prompt.items()
+                       if a and q not in confirmed and not is_personal_fact(q)]
     if user_answers:
         parts.append("ANSWERS THE USER GAVE (always use these):\n"
                      + "\n".join(f"Q: {q}\nA: {a}" for q, a in user_answers))

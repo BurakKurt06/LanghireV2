@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import QA from "./QA";
+import DefaultAnswers from "../components/DefaultAnswers";
 import {
   getQAList,
   getQAStats,
@@ -16,13 +17,13 @@ import {
 import { trackEvent } from "../lib/analytics";
 import type { QAEntry } from "../lib/types";
 
-vi.mock("react-i18next", () => ({
-  useTranslation: () => ({
-    t: (k: string, o?: Record<string, unknown>) =>
-      o ? `${k}:${JSON.stringify(o)}` : k,
-    i18n: { changeLanguage: vi.fn() },
-  }),
-}));
+// One t for every render, as react-i18next gives: a new one each render made the page fetch its
+// list again after every render, which put the mocked list back over a just-saved answer.
+vi.mock("react-i18next", () => {
+  const t = (k: string, o?: Record<string, unknown>) => (o ? `${k}:${JSON.stringify(o)}` : k);
+  const i18n = { changeLanguage: vi.fn() };
+  return { useTranslation: () => ({ t, i18n }) };
+});
 
 vi.mock("../lib/analytics", () => ({ trackEvent: vi.fn() }));
 
@@ -75,6 +76,29 @@ const entries: QAEntry[] = [
   makeEntry({ id: 2, question: "What is your expected salary?", answer: "", times_seen: 1 }),
 ];
 
+// Unmount here, before the global afterEach clears the mocks: leaving the page saves answers that
+// were typed but not yet saved, and that save's calls would otherwise land in the next test.
+afterEach(async () => {
+  cleanup();
+  await new Promise((done) => setTimeout(done, 0));
+});
+
+/** Lets the promise chains of a save (reply, then state updates) run while the clock is faked. */
+async function settle() {
+  await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+}
+
+/** The default answers on their own, opened. */
+async function openDefaultAnswers(user: ReturnType<typeof userEvent.setup>) {
+  const view = render(<DefaultAnswers />);
+  const section = await screen.findByRole("region", { name: "Default answers" });
+  await user.click(within(section).getByRole("button", { name: /Default answers/ }));
+  return { view, section };
+}
+
+/** One default answer's box, with its status line and buttons. */
+const rowOf = (box: HTMLElement) => box.closest(".rounded-xl") as HTMLElement;
+
 describe("QA page", () => {
   beforeEach(() => {
     mockGetQAList.mockResolvedValue(entries as never);
@@ -85,6 +109,7 @@ describe("QA page", () => {
     mockAutoSquashQA.mockResolvedValue({ success: true, merged: 3 } as never);
     mockSmartSquashQA.mockResolvedValue({ success: true, merged: 1 } as never);
     vi.mocked(getDefaultAnswers).mockResolvedValue({ answers: DEFAULTS } as never);
+    vi.mocked(setDefaultAnswer).mockResolvedValue({ success: true, answers: DEFAULTS } as never);
   });
 
   it("lists the default answers in one place, folded until opened", async () => {
@@ -100,7 +125,7 @@ describe("QA page", () => {
     expect(within(section).getAllByText("Changed by you")).toHaveLength(1);
   });
 
-  it("changes a default answer and can put the built-in one back", async () => {
+  it("changes a default answer when its box is left (no Save button) and can put the built-in one back", async () => {
     vi.mocked(setDefaultAnswer)
       .mockResolvedValueOnce({ success: true, answers: [{ ...DEFAULTS[0], answer: "Yes, as an intern", changed: true }, DEFAULTS[1]] } as never)
       .mockResolvedValueOnce({ success: true, answers: [{ ...DEFAULTS[0], answer: "Yes, as an intern", changed: true },
@@ -113,8 +138,12 @@ describe("QA page", () => {
     const worked = within(section).getByLabelText("Have you worked for this company before?");
     await user.clear(worked);
     await user.type(worked, "Yes, as an intern");
-    await user.click(within(section).getByRole("button", { name: "Save" }));
-    expect(vi.mocked(setDefaultAnswer)).toHaveBeenCalledWith("worked_here", "Yes, as an intern");
+    expect(within(section).queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+    expect(vi.mocked(setDefaultAnswer)).not.toHaveBeenCalled();                  // never while typing
+    await user.tab();                                                             // leaves the box
+    await waitFor(() => expect(vi.mocked(setDefaultAnswer)).toHaveBeenCalledWith("worked_here", "Yes, as an intern"));
+    const workedRow = rowOf(worked);
+    await waitFor(() => expect(within(workedRow).getByRole("status")).toHaveTextContent("Saved"));
     await waitFor(() => expect(within(section).getAllByText("Changed by you")).toHaveLength(2));   // both are now the user's
 
     await user.click(within(section).getByRole("button", { name: 'Reset "How did you hear about this job?" to the built-in answer' }));
@@ -123,6 +152,75 @@ describe("QA page", () => {
       expect(within(section).getByLabelText("How did you hear about this job?")).toHaveValue("The company's own careers website"));
     expect(within(section).getAllByText("Changed by you")).toHaveLength(1);
     expect(within(section).getByLabelText("Have you worked for this company before?")).toHaveValue("Yes, as an intern");
+  });
+
+  it("clearing a changed default answer and leaving its box puts the built-in answer back", async () => {
+    vi.mocked(setDefaultAnswer).mockResolvedValueOnce({ success: true, answers: [DEFAULTS[0],
+      { ...DEFAULTS[1], answer: DEFAULTS[1].default, changed: false }] } as never);
+    const user = userEvent.setup();
+    const { section } = await openDefaultAnswers(user);
+    const heard = within(section).getByLabelText("How did you hear about this job?");
+    await user.clear(heard);
+    expect(vi.mocked(setDefaultAnswer)).not.toHaveBeenCalled();
+    await user.tab();
+    await waitFor(() => expect(vi.mocked(setDefaultAnswer)).toHaveBeenLastCalledWith("heard_about", ""));
+    await waitFor(() => expect(heard).toHaveValue("The company's own careers website"));
+    expect(within(section).getAllByText("Built-in answer")).toHaveLength(2);
+    expect(within(section).queryByText("Changed by you")).not.toBeInTheDocument();
+  });
+
+  it("a failed default answer save keeps the text, says so, and Try again sends it again", async () => {
+    vi.mocked(setDefaultAnswer)
+      .mockRejectedValueOnce(new Error("API Error 500: down"))
+      .mockResolvedValueOnce({ success: true, answers: [{ ...DEFAULTS[0], answer: "Yes", changed: true }, DEFAULTS[1]] } as never);
+    const user = userEvent.setup();
+    const { section } = await openDefaultAnswers(user);
+    const worked = within(section).getByLabelText("Have you worked for this company before?");
+    await user.clear(worked);
+    await user.type(worked, "Yes");
+    await user.tab();
+    const row = rowOf(worked);
+    expect(await within(row).findByRole("alert")).toHaveTextContent("Couldn't save that default answer.");
+    expect(worked).toHaveValue("Yes");                                             // not lost
+    await user.click(within(row).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(row).getByRole("status")).toHaveTextContent("Saved"));
+    // Saves happen on leaving the box and on Try again only (no timer), so the calls are exact.
+    expect(vi.mocked(setDefaultAnswer).mock.calls).toEqual([["worked_here", "Yes"], ["worked_here", "Yes"]]);
+    expect(within(row).queryByRole("alert")).not.toBeInTheDocument();
+    expect(worked).toHaveValue("Yes");
+  });
+
+  it("text typed into another default answer while one is saving stays", async () => {
+    let arrive = () => {};
+    vi.mocked(setDefaultAnswer).mockImplementationOnce(() => new Promise((done) => {
+      arrive = () => done({ success: true, answers: [{ ...DEFAULTS[0], answer: "Yes", changed: true }, DEFAULTS[1]] } as never);
+    }));
+    const user = userEvent.setup();
+    const { section } = await openDefaultAnswers(user);
+    const worked = within(section).getByLabelText("Have you worked for this company before?");
+    const heard = within(section).getByLabelText("How did you hear about this job?");
+    await user.clear(worked);
+    await user.type(worked, "Yes");
+    await user.click(heard);                                                       // leaves the first box
+    const row = rowOf(worked);
+    await waitFor(() => expect(within(row).getByRole("status")).toHaveTextContent("Saving…"));
+    await user.type(heard, " and a recruiter");                                   // while that save is on its way
+    await act(async () => { arrive(); });
+    await waitFor(() => expect(within(row).getByRole("status")).toHaveTextContent("Saved"));
+    expect(worked).toHaveValue("Yes");
+    expect(heard).toHaveValue("A friend and a recruiter");
+    expect(vi.mocked(setDefaultAnswer)).not.toHaveBeenCalledWith("heard_about", expect.anything());   // still in its box
+  });
+
+  it("leaving the page with a default answer typed but its box not yet left saves it then", async () => {
+    const user = userEvent.setup();
+    const { view, section } = await openDefaultAnswers(user);
+    const worked = within(section).getByLabelText("Have you worked for this company before?");
+    await user.clear(worked);
+    await user.type(worked, "Yes");
+    expect(vi.mocked(setDefaultAnswer)).not.toHaveBeenCalled();
+    view.unmount();                                                                // another page
+    await waitFor(() => expect(vi.mocked(setDefaultAnswer)).toHaveBeenCalledWith("worked_here", "Yes"));
   });
 
   it("an answer filled in from the default answers is labelled as one", async () => {
@@ -246,6 +344,117 @@ describe("QA page", () => {
     await screen.findByText("Why do you want this job?");
     await user.type(screen.getAllByPlaceholderText("card.answerPlaceholder")[0], "!");
     expect(await screen.findByText("toast.saveFailed", {}, { timeout: 2000 })).toBeInTheDocument();
+  });
+
+  it("a saved answer saves 800 ms after its last change, not its first", async () => {
+    render(<QA />);
+    await screen.findByText("Why do you want this job?");
+    const box = screen.getAllByPlaceholderText("card.answerPlaceholder")[0];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(box, { target: { value: "A" } });
+      act(() => { vi.advanceTimersByTime(500); });
+      fireEvent.change(box, { target: { value: "AB" } });
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(mockUpdateQA).not.toHaveBeenCalled();                                // 1 s after the first change
+      await act(async () => { vi.advanceTimersByTime(300); });
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "AB"]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an answer changed while its save is on its way is saved after that save, not alongside it", async () => {
+    // Two saves at once could reach the backend in either order; the older one landing last put the
+    // old answer back, and the card said "Unsaved" for good.
+    let arrive = () => {};
+    mockUpdateQA.mockImplementationOnce(() => new Promise((done) => { arrive = () => done({ success: true } as never); }));
+    render(<QA />);
+    await screen.findByText("Why do you want this job?");
+    const box = screen.getAllByPlaceholderText("card.answerPlaceholder")[0];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(box, { target: { value: "First" } });
+      await act(async () => { vi.advanceTimersByTime(800); });
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "First"]]);
+      fireEvent.change(box, { target: { value: "Second" } });                     // while "First" is on its way
+      await act(async () => { vi.advanceTimersByTime(2000); });
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "First"]]);                    // not sent alongside it
+      await act(async () => { arrive(); });
+      await settle();
+      await act(async () => { vi.advanceTimersByTime(800); });
+      await settle();
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "First"], [1, "Second"]]);
+      expect(box).toHaveValue("Second");
+      expect(screen.queryByText("card.unsaved")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaving the page within the wait saves the answer at once", async () => {
+    const view = render(<QA />);
+    await screen.findByText("Why do you want this job?");
+    const box = screen.getAllByPlaceholderText("card.answerPlaceholder")[0];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(box, { target: { value: "Changed" } });
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(mockUpdateQA).not.toHaveBeenCalled();
+      view.unmount();                                                             // another page, 300 ms after the change
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(mockUpdateQA).toHaveBeenCalledWith(1, "Changed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaving the page while a save is on its way saves the newer answer after it", async () => {
+    let arrive = () => {};
+    mockUpdateQA.mockImplementationOnce(() => new Promise((done) => { arrive = () => done({ success: true } as never); }));
+    const view = render(<QA />);
+    await screen.findByText("Why do you want this job?");
+    const box = screen.getAllByPlaceholderText("card.answerPlaceholder")[0];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(box, { target: { value: "First" } });
+      await act(async () => { vi.advanceTimersByTime(800); });
+      fireEvent.change(box, { target: { value: "Second" } });
+      view.unmount();
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "First"]]);                    // waits for "First"
+      arrive();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "First"], [1, "Second"]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("after a failed save the answer is kept, isn't retried over and over, and Try again sends it", async () => {
+    mockUpdateQA.mockRejectedValueOnce(new Error("API Error 500: down"));
+    render(<QA />);
+    await screen.findByText("Why do you want this job?");
+    const box = screen.getAllByPlaceholderText("card.answerPlaceholder")[0];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(box, { target: { value: "Changed" } });
+      await act(async () => { vi.advanceTimersByTime(800); });
+      await settle();
+      expect(screen.getByText("toast.saveFailed")).toBeInTheDocument();
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      await settle();
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "Changed"]]);                  // no retry loop
+      expect(box).toHaveValue("Changed");
+      expect(screen.getByText("card.unsaved")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await settle();
+      expect(mockUpdateQA.mock.calls).toEqual([[1, "Changed"], [1, "Changed"]]);
+      expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+      expect(screen.queryByText("card.unsaved")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("deleting a question calls deleteQA and refetches", async () => {

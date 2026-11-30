@@ -9,6 +9,8 @@ import asyncio
 
 import pytest
 
+from core import shared_config
+
 from cli import apply_jobs
 from memory.extractors import store_learnings
 from memory.store import MemoryStore, is_instruction_like
@@ -219,3 +221,97 @@ def test_notes_about_answers_are_never_stored_or_shown(tmp_path, note):
     assert is_instruction_like(note)
     shown = store.format_for_prompt([{"content": note, "category": "form_strategy", "job_url": ACME}], ACME)
     assert note not in shown
+
+
+def test_a_personal_fact_is_asked_and_never_guessed_the_second_time(tmp_path, monkeypatch):
+    """Reviewer's finding (2026-11-23): the tool's own description said never to ask what a DEFAULT ANSWER
+    covers (the personal-facts line does, and says to ask), and asking twice was answered with "use your
+    own judgement", which for a personal fact means a guessed "No"."""
+    store = MemoryStore(tmp_path / "m.db")
+    monkeypatch.setattr(apply_jobs, "get_memory_store", lambda: store)
+
+    async def no_reply(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(apply_jobs, "wait_for_user_reply", no_reply)
+    shared_config.write_jobs({ACME: {"title": "Intern", "company": "Acme", "status": "applying"}})
+    tools = apply_jobs.build_tools({"url": ACME, "title": "Intern", "company": "Acme"}, "acme.example", False, {}, 1)
+    action = tools.registry.registry.actions["ask_for_answers"]
+    assert "a PERSONAL FACT (a criminal record, a security clearance" in action.description
+    assert "their DEFAULT ANSWERS line says to ask" in action.description
+    params = apply_jobs.UnansweredQuestions(questions=[
+        apply_jobs.UnansweredQuestion(question="Do you hold an active security clearance?", options=["Yes", "No"])])
+    first = asyncio.run(action.function(params=params, browser_session=object()))
+    assert first.extracted_content.startswith(apply_jobs.NEEDS_YOU_PREFIX)        # kept for the user
+    again = asyncio.run(action.function(params=params, browser_session=object()))
+    # Asked again in the same application (the user gave no answer): kept for the user, the question
+    # saved on the job's card (the second review: an instruction to stop left the card without one).
+    assert again.is_done and again.success is False
+    assert again.extracted_content.startswith(apply_jobs.NEEDS_YOU_PREFIX + " your answer is needed")
+    saved = shared_config.read_jobs()[ACME].get("pending_questions") or []
+    assert [q["question"] for q in saved] == ["Do you hold an active security clearance?"]
+
+
+def test_a_combined_citizenship_and_clearance_question_is_not_answered_for_the_user(tmp_path, monkeypatch):
+    """The second review: 'a U.S. citizen with an active Secret clearance?' got the citizenship shortcut's
+    'Answer Yes' for a citizen, claiming a clearance in the user's name."""
+    store = MemoryStore(tmp_path / "m.db")
+    monkeypatch.setattr(apply_jobs, "get_memory_store", lambda: store)
+    asked = []
+
+    async def no_reply(*args, **kwargs):
+        asked.append(args)
+        return None
+
+    monkeypatch.setattr(apply_jobs, "wait_for_user_reply", no_reply)
+    ref = {"profile": {"country": "US", "work_authorization": "US Citizen"}}
+    tools = apply_jobs.build_tools({"url": ACME, "title": "Intern", "company": "Acme"}, "acme.example", False, ref, 1)
+    params = apply_jobs.UnansweredQuestions(questions=[apply_jobs.UnansweredQuestion(
+        question="Are you a U.S. citizen with an active Secret clearance?", options=["Yes", "No"])])
+    result = asyncio.run(tools.registry.registry.actions["ask_for_answers"].function(params=params, browser_session=object()))
+    assert asked and "Answer Yes" not in (result.extracted_content or "")
+    assert apply_jobs.citizenship_answer("Are you a U.S. citizen?", ref["profile"])     # control: still answered
+
+
+def _asking(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path / "m.db")
+    monkeypatch.setattr(apply_jobs, "get_memory_store", lambda: store)
+    waited = []
+
+    async def no_reply(*args, **kwargs):
+        waited.append(args)
+        return None
+
+    monkeypatch.setattr(apply_jobs, "wait_for_user_reply", no_reply)
+    monkeypatch.setattr(apply_jobs, "_asked_this_run", set())       # not what earlier tests asked
+    shared_config.write_jobs({ACME: {"title": "Intern", "company": "Acme", "status": "applying"}})
+    tools = apply_jobs.build_tools({"url": ACME, "title": "Intern", "company": "Acme"}, "acme.example", False, {}, 1)
+    ask = tools.registry.registry.actions["ask_for_answers"].function
+
+    def call(question):
+        params = apply_jobs.UnansweredQuestions(questions=[apply_jobs.UnansweredQuestion(question=question)])
+        return asyncio.run(ask(params=params, browser_session=object()))
+    return store, waited, call
+
+
+def test_a_saved_answer_in_other_words_is_offered_to_the_agent_before_the_user_waits(tmp_path, monkeypatch):
+    """The user (2026-11-29): a site words a question differently from the answer they gave (Start's own
+    wording, another site's), and the run waited for them again. The agent is shown their closest saved
+    answers first and uses one it is at least 95% sure answers it; only otherwise is the user asked."""
+    store, waited, call = _asking(tmp_path, monkeypatch)
+    store.qa_set_answer("Have you ever been convicted of a crime (a felony or a misdemeanor)? If yes, what should "
+                        "applications say?", "No", source="user")
+    first = call("Have you ever been convicted of a felony?")
+    assert not waited and not first.is_done
+    assert "convicted of a crime (a felony or a misdemeanor)" in first.extracted_content
+    assert "at least 95% sure" in first.extracted_content and "record_guesses" in first.extracted_content
+    second = call("Have you ever been convicted of a felony?")            # none fits surely: the user is asked
+    assert waited and second.is_done
+
+
+def test_control_with_no_close_saved_answer_the_user_is_asked_at_once(tmp_path, monkeypatch):
+    """No extra AI step when nothing saved is close."""
+    store, waited, call = _asking(tmp_path, monkeypatch)
+    store.qa_set_answer("What is your T-shirt size?", "M", source="user")
+    result = call("Name of the school you attended before university")
+    assert waited and result.is_done

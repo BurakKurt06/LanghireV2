@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import type { SiteAccount } from "../lib/api";
-import { Save, FolderOpen, X, Upload, Trash2, Sun, Moon, Monitor } from "lucide-react";
+import { Check, Loader2, FolderOpen, X, Upload, Trash2, Sun, Moon, Monitor } from "lucide-react";
 import {
   getSettings, saveSettings, getPlugins, togglePlugin, removePlugin, importPlugin, getBrowsers,
   getEmployerPasswordSites, revealEmployerPassword, forgetSiteAccount, getProfile, patchProfile, getInbox, setInboxSchedule, revealSecret,
@@ -26,6 +26,10 @@ import { TAILOR_OPTION_LABELS, loadAutoTailor, loadTailorOptions, saveAutoTailor
 import type {
   PluginConfig, InstalledBrowser, OtherDocument, CandidateProfile, InboxStatus, TailorOptions,
 } from "../lib/types";
+
+// The app's version, put in from package.json by vite.config.ts (`define`). Declared in
+// src/vite-env.d.ts too; repeated here because the tests' tsconfig doesn't include that file.
+declare const __APP_VERSION__: string;
 
 type ProfileSettings = Pick<CandidateProfile, (typeof PROFILE_SETTINGS_FIELDS)[number]>;
 
@@ -56,7 +60,8 @@ export default function SettingsPage() {
   const [captchaApiKey, setCaptchaApiKey] = useState("");
   const [telemetryEnabled, setTelemetryEnabled] = useState(false);
   const [theme, setThemeState] = useState<ThemeMode>(getStoredTheme());
-  const [saved, setSaved] = useState(false);
+  // Saves sent and not back yet (the status line says "Saving…" meanwhile).
+  const [savesOnTheirWay, setSavesOnTheirWay] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   // Settings couldn't be read: no form (saving its defaults would replace them), just Retry.
@@ -226,7 +231,7 @@ export default function SettingsPage() {
     setBlockedDomains(blockedDomains.filter((x) => x !== d));
   };
 
-  // Everything this page saves with "Save Settings" (the profile's fields go separately).
+  // Everything this page saves by itself (the profile's fields go separately).
   const settingsPayload = {
         resume_path: resumePath,
         blocked_domains: blockedDomains,
@@ -259,9 +264,10 @@ export default function SettingsPage() {
 
   const handleSave = async () => {
     if (autosaveTimer.current !== null) {
-      clearTimeout(autosaveTimer.current);   // Save Settings now: not the same save again in a moment
+      clearTimeout(autosaveTimer.current);   // saving now (Try again): not the same save again in a moment
       autosaveTimer.current = null;
     }
+    setSavesOnTheirWay((n) => n + 1);
     try {
       setSaveError(null);
       const sentKey = payloadKey;
@@ -274,11 +280,11 @@ export default function SettingsPage() {
         await patchProfile(own as Partial<CandidateProfile>);
         setSavedProfileKey(JSON.stringify(own));   // what was sent, not what the page shows now
       }
-      setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
     } catch (e) {
       setSaveError("Failed to save settings. Please try again.");
       console.error("Failed to save settings:", e);
+    } finally {
+      setSavesOnTheirWay((n) => n - 1);
     }
   };
 
@@ -313,6 +319,17 @@ export default function SettingsPage() {
     if (unsaved.current) void saveNow.current();
   }, []);
 
+  // The status line (no Save button, the user's request of 11-22): "Saving…" from a change until
+  // its save is back, so it never says "All changes saved" during the 800 ms wait. The settings as
+  // loaded, then what each save sent: the same as savedKey, kept as state so the page can show it.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  if (!loading && !loadFailed && loadedKey === null) setLoadedKey(payloadKey);
+  const backendKey = settingsSentKey ?? loadedKey;
+  const changesWaiting = !loading && !loadFailed && backendKey !== null
+    && (payloadKey !== backendKey || profileChanged);
+  const saveStatus = saveError ? "Not saved"
+    : savesOnTheirWay > 0 || changesWaiting ? "Saving…" : "All changes saved";
+
   if (loading) return <LoadingSpinner />;
 
   const loadError = (
@@ -344,16 +361,19 @@ export default function SettingsPage() {
         title="Settings"
         subtitle="Changes are saved as you make them"
         actions={section !== "ai-model" && !loadFailed ? (
-          <button onClick={handleSave} className="btn-primary" aria-label="Save Settings">
-            <Save className="w-4 h-4" />
-            {saved ? "Saved" : "Save Settings"}
-          </button>
+          <p role="status" aria-label="Save status"
+            className={`flex items-center gap-1.5 text-[13px] ${saveError ? "text-destructive" : "text-muted-foreground"}`}>
+            {saveStatus === "Saving…" && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
+            {saveStatus === "All changes saved" && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
+            {saveStatus}
+          </p>
         ) : undefined}
       />
       {saveError && (
-        <div className="error-banner mb-5 flex items-center justify-between">
-          {saveError}
-          <button onClick={() => setSaveError(null)} aria-label="Dismiss" className="text-destructive hover:text-destructive/80"><X className="w-4 h-4" /></button>
+        // Stays until a save works (Try again, or the next change): the edits are kept meanwhile.
+        <div role="alert" className="error-banner mb-5 flex items-center justify-between gap-3">
+          <span>{saveError}</span>
+          <button type="button" onClick={() => void handleSave()} className="btn-secondary">Try again</button>
         </div>
       )}
 
@@ -727,10 +747,14 @@ export default function SettingsPage() {
           ))}
           {panel("app", (
             <>
-              {/* Logs and Send feedback don't need the settings: they stay when the settings can't be read. */}
-              {loadFailed ? loadError : (
+              {/* The version comes from package.json when the app is built (vite.config.ts). */}
+              <Group label="About" first>
+                <p className="text-[13px] text-muted-foreground">LangHireV2 version {__APP_VERSION__}</p>
+              </Group>
+              {/* The version, Logs and Send feedback don't need the settings: they stay when the settings can't be read. */}
+              {loadFailed ? <div className="mt-5">{loadError}</div> : (
               <>
-              <Group first>
+              <Group>
                 <div>
                   <label htmlFor="browser-choice" className="block text-sm font-semibold text-foreground mb-1.5">
                     Browser the agent uses

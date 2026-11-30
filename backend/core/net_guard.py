@@ -28,6 +28,13 @@ from pathlib import Path
 
 DEAD_PROXY = "PROXY 127.0.0.1:9"
 GMAIL_HOSTS = ("mail.google.com", "gmail.com", "inbox.google.com")
+# Agent browsers keep the Google sign-in ("Sign in with Google" applications and invisible CAPTCHAs need
+# it; the user's choice, 2026-11-23). What no application needs stays out of their reach, so a page can't
+# steer the agent there while it is signed in as the user: Google's account, password, payment, export,
+# photo and contact pages. Sign-in (accounts.google.com), Forms and Drive uploads stay open.
+GOOGLE_ACCOUNT_HOSTS = ("myaccount.google.com", "passwords.google.com", "takeout.google.com", "pay.google.com",
+                        "payments.google.com", "photos.google.com", "contacts.google.com")
+AGENT_BLOCKED_HOSTS = GMAIL_HOSTS + GOOGLE_ACCOUNT_HOSTS
 
 _PAC = r"""
 var ALLOWED = %(allowed)s;
@@ -72,7 +79,7 @@ function FindProxyForURL(url, host) {
 def pac_script(block_mail: bool, allowed_hosts: list[str] | None = None) -> str:
     allowed = sorted({h.strip().lower() for h in (allowed_hosts or []) if isinstance(h, str) and h.strip()})
     return _PAC % {"allowed": json.dumps(allowed), "block_mail": "true" if block_mail else "false",
-                   "mail": json.dumps(list(GMAIL_HOSTS)), "dead": DEAD_PROXY}
+                   "mail": json.dumps(list(AGENT_BLOCKED_HOSTS)), "dead": DEAD_PROXY}
 
 
 def pac_arg(block_mail: bool, allowed_hosts: list[str] | None = None) -> str:
@@ -116,7 +123,7 @@ function FindProxyForURL(url, host) {
 def direct_pac_script(block_mail: bool, allowed_hosts: list[str] | None = None) -> str:
     allowed = sorted({h.strip().lower().rstrip(".") for h in (allowed_hosts or []) if isinstance(h, str) and h.strip()})
     return _DIRECT_PAC % {"allowed": json.dumps(allowed), "block_mail": "true" if block_mail else "false",
-                          "mail": json.dumps(list(GMAIL_HOSTS)), "dead": DEAD_PROXY}
+                          "mail": json.dumps(list(AGENT_BLOCKED_HOSTS)), "dead": DEAD_PROXY}
 
 
 def direct_args(block_mail: bool, allowed_hosts: list[str] | None = None) -> list[str]:

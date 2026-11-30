@@ -661,3 +661,59 @@ def test_browser_use_telemetry_is_off():
     from browser_use.telemetry.service import ProductTelemetry
     assert os.environ["ANONYMIZED_TELEMETRY"] == "false"
     assert ProductTelemetry()._posthog_client is None
+
+
+def test_an_earlier_guess_about_a_personal_fact_never_reaches_the_agent(base_profile, monkeypatch, tmp_path):
+    """Reviewer's finding (2026-11-23): before personal facts were "never assumed", runs saved the agent's
+    "No." to clearance and conviction questions in the Q&A store, and every later prompt showed them
+    again as "answers recorded in earlier applications". Only the user's own answer to such a question
+    counts; ordinary earlier answers are still shown."""
+    from memory.store import MemoryStore
+    store = MemoryStore(tmp_path / "qa.db")
+    monkeypatch.setattr(sc, "get_memory_store", lambda: store)
+    for question, answer in [("Do you hold an active security clearance?", "No."),
+                             ("Have you ever been convicted of a felony?", "No"),
+                             ("Are you bound by a non-compete agreement?", "No"),
+                             ("Have you ever been terminated or asked to resign from a job?", "No"),
+                             ("How many years of Python experience do you have?", "3")]:
+        store.qa_add(question=question, answer=answer)
+    store.qa_set_answer("Have you served in the military?", "Yes, 2015-2019, US Army", source="user")
+    ctx = sc.build_memory_context(base_profile, qa={})
+    for guessed in ("security clearance", "convicted of a felony", "non-compete", "terminated"):
+        assert guessed not in ctx, guessed
+    assert "Q: How many years of Python experience do you have?\nA: 3" in ctx
+    assert "Q: Have you served in the military?\nA: Yes, 2015-2019, US Army" in ctx     # the user's own
+
+
+@pytest.mark.parametrize("question, personal", [
+    ("Do you have an active Secret clearance?", True), ("Have you ever been convicted of a crime?", True),
+    ("Have you been arrested or pleaded guilty to an offence?", True), ("Are you a former government official?", True),
+    ("Have you served in the armed forces?", True), ("Have you ever been disciplined by a professional body?", True),
+    ("Are you subject to a non-solicitation or non-compete agreement?", True),
+    ("Have you ever been dismissed from employment?", True),
+    # The second review's wordings the first matcher missed:
+    ("Have you ever been found guilty of a crime?", True), ("Have you ever been charged with a crime?", True),
+    ("Have you ever pled no contest?", True), ("Do you have any DUI or DWI on your record?", True),
+    ("Do you hold an active TS/SCI?", True), ("Do you currently hold an active Secret or Top Secret?", True),
+    ("Are you able to obtain a Public Trust?", True), ("Have you ever been employed by the federal government?", True),
+    ("Are you a current or former federal employee?", True), ("Have you worked for the U.S. Government?", True),
+    ("Are you an employee of a government entity or state-owned enterprise?", True),
+    ("Have you ever held public office?", True), ("Are you a politically exposed person?", True),
+    ("Have you ever been let go or separated from employment for cause?", True),
+    ("Have you ever been involuntarily separated?", True), ("Have you ever been asked to leave a job?", True),
+    ("Has your professional license ever been suspended or revoked?", True),
+    ("Have you been debarred or sanctioned by a regulatory authority?", True),
+    ("Are you bound by any agreement with your current employer that would restrict your work here?", True),
+    ("Are you a member of the National Guard or Reserves?", True), ("Have you served on active duty?", True),
+    ("Are you a protected veteran?", False),             # a voluntary self-identification: the profile's
+    ("How did you hear about us?", False), ("Are you legally authorized to work in the US?", False),
+    ("Years of experience with government contracts?", False), ("Describe a conflict you resolved.", False),
+    # ... and the ones it matched wrongly:
+    ("Years of experience with customs clearance?", False), ("Describe your experience with voltage regulator design.", False),
+    ("Have you terminated and tested fiber optic cables?", False), ("Do you work well in cross-disciplinary teams?", False),
+    ("How do you stay disciplined when working remotely?", False), ("Are you certified in BLS for cardiac arrest response?", False),
+    ("Describe a time a project was dismissed by stakeholders.", False), ("Have you completed the medical clearance process?", False),
+])
+def test_what_counts_as_a_personal_fact(question, personal):
+    from core import default_answers
+    assert default_answers.is_personal_fact(question) is personal

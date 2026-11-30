@@ -308,9 +308,14 @@ describe("PendingTab", () => {
     render(<PendingTab onJobsChanged={onJobsChanged} stats={stats} />);
     await user.click(await screen.findByRole("button", { name: "Edit retry note for Frontend Engineer" }));
     await user.type(screen.getByLabelText("Retry note for Frontend Engineer"), "Choose the saved education option");
-    await user.click(screen.getByRole("button", { name: "Save note" }));
+    expect(mockSaveJobNote).not.toHaveBeenCalled();                       // not while typing
+    expect(screen.queryByRole("button", { name: "Save note" })).not.toBeInTheDocument();
+    await user.tab();                                                     // leaving the field saves it
+    await waitFor(() => expect(mockSaveJobNote).toHaveBeenCalledWith(failedJob.url, "Choose the saved education option"));
+    expect(screen.getByLabelText("Retry note for Frontend Engineer")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByLabelText("Retry note for Frontend Engineer")).not.toBeInTheDocument());
-    expect(mockSaveJobNote).toHaveBeenCalledWith(failedJob.url, "Choose the saved education option");
+    expect(mockSaveJobNote).toHaveBeenLastCalledWith(failedJob.url, "Choose the saved education option");
     expect(mockStartApplying).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "jobItem.retry" }));
     expect(await screen.findByLabelText(/Note for the agent/)).toHaveValue("Choose the saved education option");
@@ -322,9 +327,15 @@ describe("PendingTab", () => {
     render(<PendingTab onJobsChanged={onJobsChanged} stats={stats} />);
     await user.click(await screen.findByRole("button", { name: "Edit retry note for Frontend Engineer" }));
     await user.type(screen.getByLabelText("Retry note for Frontend Engineer"), "Keep this draft");
-    await user.click(screen.getByRole("button", { name: "Save note" }));
+    await user.tab();                                                     // leaving the field saves it
     expect(await screen.findByRole("alert")).toHaveTextContent("Disk unavailable");
     expect(screen.getByLabelText("Retry note for Frontend Engineer")).toHaveValue("Keep this draft");
+    // Close tries again; when that fails too, the note stays open with the error.
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(mockSaveJobNote.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.getByLabelText("Retry note for Frontend Engineer")).toHaveValue("Keep this draft");
+    expect(screen.getByRole("alert")).toHaveTextContent("Disk unavailable");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
     expect(mockStartApplying).not.toHaveBeenCalled();
   });
 
@@ -422,12 +433,14 @@ describe("PendingTab", () => {
     const freeText = within(box).getByLabelText("Describe a project you are proud of.");
     expect(freeText.tagName).toBe("TEXTAREA");
 
-    const saveBtn = within(box).getByRole("button", { name: "Save answers" });
-    expect(saveBtn).toBeDisabled(); // nothing answered yet
-    await user.selectOptions(choice, "Yes");
-    expect(saveBtn).toBeEnabled();
+    // No Save button (the user's request of 11-22): typed text saves when its field is left, never
+    // while typing; a choice saves at once.
+    expect(within(box).queryByRole("button", { name: "Save answers" })).not.toBeInTheDocument();
+    await user.type(freeText, "A shop");
+    expect(vi.mocked(answerJobQuestions)).not.toHaveBeenCalled();
+    await user.clear(freeText);
     mockGetJobs.mockClear();
-    await user.click(saveBtn);
+    await user.selectOptions(choice, "Yes");
 
     await waitFor(() =>
       expect(vi.mocked(answerJobQuestions)).toHaveBeenCalledWith(pendingJob.url, {

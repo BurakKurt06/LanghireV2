@@ -1531,6 +1531,36 @@ class TestFailureFixes:
         assert args[-1].startswith("https://accounts.google.com/")
         assert not any("remote-debugging" in a or "enable-automation" in a for a in args)
 
+    def _gmail_cookies(self, profile, created_s_ago=60):
+        import sqlite3
+        import time
+        store = profile / "Default" / "Network"
+        store.mkdir(parents=True, exist_ok=True)
+        made = int((time.time() - created_s_ago + 11644473600) * 1_000_000)
+        conn = sqlite3.connect(store / "Cookies")
+        conn.execute("CREATE TABLE IF NOT EXISTS cookies (host_key TEXT, name TEXT, value TEXT, "
+                     "expires_utc INTEGER, creation_utc INTEGER)")
+        conn.execute("DELETE FROM cookies")
+        conn.executemany("INSERT INTO cookies VALUES ('.google.com', ?, 'made-up', 0, ?)",
+                         [("SID", made), ("HSID", made), ("SSID", made)])
+        conn.commit()
+        conn.close()
+
+    def test_gmail_shows_signed_out_when_google_ended_the_session(self, auth_client, data_dir):
+        """The user (2026-11-23): when Google ends the session (a password change, a sign-out elsewhere), its
+        cookies stay, so Settings and Start said "signed in" and verification codes quietly failed. The
+        app's own Gmail reading noticing it is what counts, until a newer sign-in is made."""
+        from core import inbox
+        profile = data_dir / "browser_profile"
+        self._gmail_cookies(profile, created_s_ago=3600)
+        assert auth_client.get("/auth/status").json()["gmail"]["logged_in"] is True
+        inbox.note_gmail_session(False)                          # the reader found Gmail signed out
+        assert auth_client.get("/auth/status").json()["gmail"]["logged_in"] is False
+        self._gmail_cookies(profile, created_s_ago=0)           # the user signed in again
+        assert auth_client.get("/auth/status").json()["gmail"]["logged_in"] is True
+        inbox.note_gmail_session(True)                           # and the reader read it fine
+        assert inbox.gmail_signed_out_at() is None
+
 
 
 class TestBatch1Api:

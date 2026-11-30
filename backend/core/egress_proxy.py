@@ -20,9 +20,9 @@ def _address_for(host: str, port: int, block_mail: bool, allowed_hosts: tuple[st
     host = host.lower().rstrip(".")
     if not host or any(c in host for c in "/\\@%\x00"):
         raise ValueError("Invalid proxy destination")
-    if block_mail and any(host == name or host.endswith("." + name)
-                          for name in ("mail.google.com", "gmail.com", "inbox.google.com")):
-        raise ValueError("Mail is unavailable to the application agent")
+    from .net_guard import AGENT_BLOCKED_HOSTS   # here: net_guard imports this module
+    if block_mail and any(host == name or host.endswith("." + name) for name in AGENT_BLOCKED_HOSTS):
+        raise ValueError("Mail and Google account pages are unavailable to the application agent")
     if host in allowed_hosts:
         # An explicit user allowance is the only way to connect to a private address.
         answers = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}

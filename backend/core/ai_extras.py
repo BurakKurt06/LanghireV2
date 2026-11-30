@@ -46,8 +46,25 @@ def _profile_facts(profile: dict) -> str:
         f"Needs visa sponsorship: {profile.get('visa_sponsorship_needed', '')}",
         f"Nationality: {profile.get('nationality', '')}" if profile.get("nationality") else "",
         f"GPA: {screening.get('gpa', '')}" if screening.get("gpa") else "",
-        "Security clearance: none",
+        f"Security clearance: {_clearance()}",
     ) if line)
+
+
+def _clearance() -> str:
+    """The user's own answer to Start's clearance question (2026-11-29: it was always "none"), else "none"."""
+    try:
+        try:
+            from core import run_checks
+            from core.shared_config import get_memory_store
+        except ImportError:  # pragma: no cover
+            from backend.core import run_checks
+            from backend.core.shared_config import get_memory_store
+        question = next(q for _, q in run_checks.PERSONAL_FACTS if "clearance" in q)
+        store = get_memory_store()
+        answer = (store.qa_user_answer(question) if store is not None else "") or ""
+        return answer.strip()[:200] or "none"
+    except Exception:
+        return "none"
 
 
 def fit_prompt(title: str, company: str, description: str, profile: dict, location_note: str = "") -> str:

@@ -5,6 +5,11 @@ interface QuestionFieldsProps {
   questions: PendingQuestion[];
   answers: Record<string, string>;
   onChange: (answers: Record<string, string>) => void;
+  /**
+   * An answer is finished, so it can be saved: a typed field lost focus (never while typing), or a
+   * choice was picked or a box ticked (at once). Gets that question's whole current answer.
+   */
+  onCommit?: (question: string, value: string) => void;
   /** Smaller text, for the sidebar run panel. */
   compact?: boolean;
 }
@@ -18,7 +23,7 @@ const OTHER = "\u0000other";
  * A "tick all that apply" question gets tick boxes (the answer is the ticked choices, in order);
  * any list of choices also takes a typed answer, for a choice the list leaves out.
  */
-export default function QuestionFields({ questions, answers, onChange, compact }: QuestionFieldsProps) {
+export default function QuestionFields({ questions, answers, onChange, onCommit, compact }: QuestionFieldsProps) {
   // Ids unique to this list: the run panel and several job cards can show questions at once.
   const uid = useId();
   const [ticked, setTicked] = useState<Record<string, string[]>>({});
@@ -43,6 +48,7 @@ export default function QuestionFields({ questions, answers, onChange, compact }
             const ordered = options.filter((o) => next.includes(o));
             setTicked({ ...ticked, [q.question]: ordered });
             set(q.question, ordered.join(", "));
+            onCommit?.(q.question, ordered.join(", "));
           };
           return (
             <fieldset key={q.question}>
@@ -72,6 +78,8 @@ export default function QuestionFields({ questions, answers, onChange, compact }
                   const other = e.target.value === OTHER;
                   setTyping({ ...typing, [q.question]: other });
                   set(q.question, other ? "" : e.target.value);
+                  // A picked choice is the whole answer; "type it" waits for what is typed.
+                  if (!other) onCommit?.(q.question, e.target.value);
                 }}
                 className={field}>
                 <option value="">Choose…</option>
@@ -81,6 +89,7 @@ export default function QuestionFields({ questions, answers, onChange, compact }
               {own && (
                 <input aria-label={`Your answer: ${q.question}`} value={answers[q.question] ?? ""}
                   onChange={(e) => set(q.question, e.target.value)} placeholder="Type the answer as the form should get it"
+                  onBlur={(e) => onCommit?.(q.question, e.currentTarget.value)}
                   className={field} />
               )}
             </div>
@@ -93,10 +102,13 @@ export default function QuestionFields({ questions, answers, onChange, compact }
             <label htmlFor={id} className="block font-semibold text-foreground whitespace-pre-wrap">{q.question}</label>
             {q.field_type === "date" ? (
               <input id={id} value={answers[q.question] ?? ""} onChange={(e) => set(q.question, e.target.value)}
+                onBlur={(e) => onCommit?.(q.question, e.currentTarget.value)}
                 placeholder="e.g. June 2027" className={field} />
             ) : (
               <textarea id={id} rows={compact ? 2 : 3} value={answers[q.question] ?? ""}
-                onChange={(e) => set(q.question, e.target.value)} placeholder="Your answer" className={field} />
+                onChange={(e) => set(q.question, e.target.value)}
+                onBlur={(e) => onCommit?.(q.question, e.currentTarget.value)}
+                placeholder="Your answer" className={field} />
             )}
           </div>
         );

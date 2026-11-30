@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback, useId } from "react";
-import { Save } from "lucide-react";
+import { useState, useEffect, useCallback, useId, useRef } from "react";
+import { Check, Loader2 } from "lucide-react";
 import { getProfile, patchProfile, getCountries } from "../lib/api";
 import type { CandidateProfile, CountryConfig } from "../lib/types";
 import { PageHeader, LoadingSpinner, Section } from "../components/ui";
@@ -43,6 +43,15 @@ const defaultProfile: CandidateProfile = {
   job_search: DEFAULT_JOB_SEARCH,
 };
 
+/** This page's fields: job-search preferences and the AI instructions are edited in Settings.
+ *  The backend updates just these, atomically, on the profile as saved now. */
+const ownFields = (p: CandidateProfile): Partial<CandidateProfile> => Object.fromEntries(
+  Object.entries(p).filter(([key]) => !(PROFILE_SETTINGS_FIELDS as readonly string[]).includes(key)),
+) as Partial<CandidateProfile>;
+
+/** Changes save by themselves this long after the last one (the same wait as Settings). */
+const AUTOSAVE_MS = 800;
+
 export default function Profile() {
   const uid = useId();  // links each label to its field
   const { t } = useTranslation("profile");
@@ -51,24 +60,35 @@ export default function Profile() {
   const [noticePeriodOptions, setNoticePeriodOptions] = useState<string[]>([]);
   const [newSkill, setNewSkill] = useState("");
   const [newLanguage, setNewLanguage] = useState("");
-  const [saved, setSaved] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   // The profile couldn't be read: no form (saving its blanks would replace it), just Retry.
   const [loadFailed, setLoadFailed] = useState(false);
+  // What the backend has of this page's fields: set on load, and when a save comes back to what that
+  // save SENT (not what the page shows by then), so an edit made while it was on its way still
+  // differs and is saved next. null until the profile has loaded: nothing is saved before that.
+  const [savedKey, setSavedKey] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  // What a failed save sent: not sent again by itself (every 800 ms) until the next change or Try again.
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  // The save on its way and what it sent (for leaving the page while it is).
+  const inFlight = useRef<{ request: Promise<unknown>; key: string } | null>(null);
 
   const countryConfig = profile.country ? countries[profile.country] : null;
 
   const load = useCallback(() => {
     Promise.all([
-      getProfile().then((data) => setProfile({
-        ...defaultProfile,
-        ...data,
-        screening: { ...defaultProfile.screening!, ...(data.screening || {}) },
-        search_area: { ...defaultProfile.search_area!, ...(data.search_area || {}) },
-        job_search: withDefaults(data.job_search),
-        education: { ...defaultProfile.education, ...(data.education || {}) },
-      })).catch(() => setLoadFailed(true)),
+      getProfile().then((data) => {
+        const loaded: CandidateProfile = {
+          ...defaultProfile,
+          ...data,
+          screening: { ...defaultProfile.screening!, ...(data.screening || {}) },
+          search_area: { ...defaultProfile.search_area!, ...(data.search_area || {}) },
+          job_search: withDefaults(data.job_search),
+          education: { ...defaultProfile.education, ...(data.education || {}) },
+        };
+        setProfile(loaded);
+        setSavedKey(JSON.stringify(ownFields(loaded)));   // loading alone never saves
+      }).catch(() => setLoadFailed(true)),
       getCountries().then((data) => {
         setCountries(data.countries);
         setNoticePeriodOptions(data.notice_period_options || []);
@@ -79,6 +99,7 @@ export default function Profile() {
   const retry = () => {
     setLoading(true);
     setLoadFailed(false);
+    setSavedKey(null);
     load();
   };
 
@@ -103,12 +124,10 @@ export default function Profile() {
         },
       };
     });
-    setSaved(false);
   };
 
   const update = (field: string, value: unknown) => {
     setProfile((p) => ({ ...p, [field]: value }));
-    setSaved(false);
   };
 
   const updateNested = (parent: keyof Pick<CandidateProfile, "address" | "education" | "salary_expectation" | "screening" | "search_area">, field: string, value: unknown) => {
@@ -119,7 +138,6 @@ export default function Profile() {
       }
       return p;
     });
-    setSaved(false);
   };
 
   const addToList = (field: keyof CandidateProfile, value: string, setter: (v: string) => void) => {
@@ -135,22 +153,60 @@ export default function Profile() {
     update(field, (profile[field] as string[]).filter((v) => v !== value));
   };
 
+  const own = ownFields(profile);
+  const ownKey = JSON.stringify(own);
+  // Something on the page isn't saved yet. Never before the profile has loaded or after it failed
+  // to: saving then could replace it with defaults.
+  const changed = !loading && !loadFailed && savedKey !== null && ownKey !== savedKey;
+  // The last save of exactly what the page shows failed: the error and Try again show.
+  const failed = changed && !saving && ownKey === failedKey;
+
+  // Sends this page's fields as they are now (one PATCH; the Settings fields stay as saved).
   const handleSave = async () => {
+    const key = ownKey;
+    setSaving(true);
+    setFailedKey(null);
+    let request: Promise<unknown> | null = null;
     try {
-      setSaveError(null);
-      // Only this page's fields: job-search preferences and the AI instructions are edited in
-      // Settings. The backend updates just these, atomically, on the profile as saved now.
-      const own = Object.fromEntries(
-        Object.entries(profile).filter(([key]) => !(PROFILE_SETTINGS_FIELDS as readonly string[]).includes(key)),
-      );
-      await patchProfile(own as Partial<CandidateProfile>);
-      setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
+      request = Promise.resolve(patchProfile(own));
+      inFlight.current = { request, key };
+      await request;
+      setSavedKey(key);   // what was sent, not what the page shows now
     } catch (e) {
-      setSaveError(t("saveError"));
+      setFailedKey(key);
       console.error("Failed to save profile:", e);
+    } finally {
+      if (inFlight.current?.request === request) inFlight.current = null;
+      setSaving(false);
     }
   };
+
+  // Changes save by themselves 800 ms after the last one; every change restarts the wait. One save
+  // at a time: a change made while a save is on its way is saved when that save has come back.
+  const saveNow = useRef(handleSave);
+  const latest = useRef({ changed, own, ownKey });
+  useEffect(() => {
+    saveNow.current = handleSave;
+    latest.current = { changed, own, ownKey };
+  });
+  useEffect(() => {
+    if (!changed || saving || ownKey === failedKey) return;
+    const timer = setTimeout(() => { void saveNow.current(); }, AUTOSAVE_MS);
+    return () => clearTimeout(timer);
+  }, [changed, saving, ownKey, failedKey]);
+  // Leaving the page within 800 ms of the last change (or while a save is on its way) saves the
+  // rest then; steady typing followed by a click on another page would otherwise save nothing.
+  useEffect(() => () => {
+    const { changed: unsaved, own: fields, ownKey: key } = latest.current;
+    if (!unsaved) return;
+    const send = () => {
+      Promise.resolve(patchProfile(fields)).catch((e: unknown) => console.error("Failed to save profile:", e));
+    };
+    const pending = inFlight.current;
+    if (!pending) send();
+    else if (pending.key === key) pending.request.catch(send);   // that save has it: again only if it fails
+    else pending.request.then(send, send);                       // after it, so the newer one lands last
+  }, []);
 
   if (loading) return <LoadingSpinner />;
 
@@ -171,14 +227,17 @@ export default function Profile() {
         title={t("title")}
         subtitle={t("subtitle")}
         actions={
-          <button onClick={handleSave} className="btn-primary">
-            <Save className="w-4 h-4" />
-            {saved ? t("saved") : t("save")}
-          </button>
+          <span role="status" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
+            {!failed && (saving || changed) && <><Loader2 className="w-4 h-4 animate-spin" aria-hidden />{t("saving")}</>}
+            {!failed && !saving && !changed && <><Check className="w-4 h-4" aria-hidden />{t("allSaved")}</>}
+          </span>
         }
       />
-      {saveError && (
-        <div className="error-banner mb-5">{saveError}</div>
+      {failed && (
+        <div role="alert" className="error-banner mb-5 flex items-center justify-between gap-3">
+          <span>{t("saveError")}</span>
+          <button type="button" onClick={() => void handleSave()} className="btn-secondary">{t("retry")}</button>
+        </div>
       )}
       <p className="text-[13px] text-muted-foreground mb-5">
         {t("movedToSettings")}{" "}

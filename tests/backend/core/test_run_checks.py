@@ -164,3 +164,37 @@ def test_one_answer_frees_every_job_that_only_waited_on_it(store):
     }
     changed = run_checks.answer_everywhere(jobs, "What is your notice period in weeks?", store)
     assert changed == {"https://a.example/1": None, "https://a.example/2": [{"question": "Your T-shirt size?"}]}
+
+
+# ── personal facts: never assumed, asked once (Antigravity's review and Codex, 2026-11-23) ──────────
+def test_personal_facts_are_asked_once_before_the_first_run(store):
+    """Nothing in the profile says whether there is a criminal record, a clearance, government or military
+    service, discipline or a non-compete, and "No" by default could be false. Start asks each once."""
+    queued = [job("https://boards.greenhouse.io/acme/jobs/3"), job("https://acme.example/jobs/4")]
+    asked = run_checks.personal_questions(queued, store, {})
+    texts = [a["question"] for a in asked]
+    assert len(texts) == len(run_checks.PERSONAL_FACTS) == 5
+    for words in ("convicted of a crime", "security clearance", "military", "dismissed", "non-compete"):
+        assert sum(words in t for t in texts) == 1, words
+    assert all(a["jobs"] == 2 and a["field_type"] == "text" and "never assumed" in a["why"] for a in asked)
+
+
+def test_a_personal_fact_answered_once_is_never_asked_again(store):
+    queued = [job("https://acme.example/jobs/4")]
+    first = run_checks.personal_questions(queued, store, {})[0]["question"]
+    store.qa_set_answer(first, "No", source="user")
+    assert first not in [a["question"] for a in run_checks.personal_questions(queued, store, {})]
+    assert len(run_checks.personal_questions(queued, store, {})) == 4
+
+
+def test_the_users_own_default_line_answers_them(store):
+    """Someone who wrote their own line on the Q&A page (Default answers) isn't asked those again."""
+    queued = [job("https://acme.example/jobs/4")]
+    settings = {"default_answers": {"other_special": "No.", "non_compete": "No."}}
+    assert run_checks.personal_questions(queued, store, settings) == []
+    only_compete = run_checks.personal_questions(queued, store, {"default_answers": {"other_special": "No."}})
+    assert [a["question"] for a in only_compete] == [q for ident, q in run_checks.PERSONAL_FACTS if ident == "non_compete"]
+
+
+def test_control_nothing_queued_nothing_personal_is_asked(store):
+    assert run_checks.personal_questions([], store, {}) == []
