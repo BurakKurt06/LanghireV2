@@ -124,6 +124,39 @@ def test_a_question_another_job_on_the_site_waits_on_is_asked_before_the_run(sto
     assert [(a["question"], a["jobs"]) for a in asked] == [("What is your notice period in weeks?", 2)]
 
 
+@pytest.mark.parametrize("waiting_url,queued_urls,expected", [
+    # Workday: the company is the first part of the address (wd1 and wd5 are the same company).
+    ("https://northwind.wd1.myworkdayjobs.com/External/job/1",
+     ["https://northwind.wd5.myworkdayjobs.com/Careers/job/2", "https://umbrella.wd1.myworkdayjobs.com/Ext/job/3",
+      "https://hooli.wd3.myworkdayjobs.com/Ext/job/4"], 1),
+    # Lever, Ashby, Greenhouse, SmartRecruiters: every company shares one address; the company is in the path.
+    ("https://jobs.lever.co/northwind/1", ["https://jobs.lever.co/umbrella/2", "https://jobs.lever.co/northwind/3",
+                                           "https://jobs.lever.co/hooli/4"], 1),
+    ("https://jobs.ashbyhq.com/northwind/1", ["https://jobs.ashbyhq.com/umbrella/2", "https://jobs.ashbyhq.com/hooli/3"], 0),
+    ("https://boards.greenhouse.io/northwind/jobs/1",
+     ["https://job-boards.greenhouse.io/northwind/jobs/2", "https://job-boards.greenhouse.io/umbrella/jobs/3"], 1),
+    ("https://jobs.smartrecruiters.com/Northwind/1", ["https://jobs.smartrecruiters.com/Umbrella/2"], 0),
+    ("https://careers-northwind.icims.com/jobs/1/x/job", ["https://careers-umbrella.icims.com/jobs/2/y/job"], 0),
+    # A company's own site still counts its other addresses.
+    ("https://careers.northwind.example/jobs/1", ["https://careers.northwind.example/jobs/2"], 1),
+])
+def test_a_question_one_company_waits_on_is_asked_only_for_that_companys_jobs(store, waiting_url, queued_urls, expected):
+    """One company's question (its references, its own essay) isn't every company's on the same hiring system."""
+    waiting = job(waiting_url, "needs_you", pending_questions=[QUESTION])
+    queued = [job(u) for u in queued_urls]
+    asked = run_checks.start_questions(queued, {waiting["url"]: waiting, **{j["url"]: j for j in queued}}, store, PROFILE)
+    assert [a["jobs"] for a in asked] == ([expected] if expected else [])
+
+
+def test_an_earlier_runs_question_is_asked_only_for_the_company_that_asked_it(store):
+    store.qa_add("Fill in our equal-opportunity survey", answer="", source_domain="northwind.wd1.myworkdayjobs.com")
+    store.qa_add("Why this team?", answer="", source_domain="jobs.ashbyhq.com")       # no company: none of them
+    queued = [job("https://northwind.wd5.myworkdayjobs.com/Ext/job/1"), job("https://umbrella.wd1.myworkdayjobs.com/Ext/job/2"),
+              job("https://jobs.ashbyhq.com/hooli/3")]
+    asked = run_checks.start_questions(queued, {}, store, PROFILE)
+    assert [(a["question"], a["jobs"]) for a in asked] == [("Fill in our equal-opportunity survey", 1)]
+
+
 def test_a_question_a_site_asked_in_an_earlier_run_is_asked_before_the_run(store):
     store.qa_add("How many hours a week can you work?", answer="", source_domain="acme.example")
     store.qa_add("Favourite colour?", answer="", source_domain="unrelated.example")

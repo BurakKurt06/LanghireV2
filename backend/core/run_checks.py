@@ -17,7 +17,7 @@ balance call.
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from . import captcha, dates, usage_meter
 
@@ -75,14 +75,40 @@ def _host(url: str) -> str:
         return ""
 
 
-def _family(host: str) -> str:
-    """The part of a host that hiring sites of one system share: 'acme.tal.net' -> 'tal.net'."""
-    parts = [p for p in (host or "").split(".") if p]
-    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+# Hiring systems many companies share. A question one company asks there (its references, its own
+# essay) isn't every company's (user, 2026-12-10: one company's references question was asked for
+# every Workday job), so a question counts only for the same company: the id in the link
+# (job_page.tenant), and none when the link names no company.
+HIRING_SYSTEMS = ("myworkdayjobs.com", "myworkdaysite.com", "greenhouse.io", "lever.co", "ashbyhq.com",
+                  "smartrecruiters.com", "workable.com", "icims.com", "jobvite.com", "ultipro.com", "brassring.com",
+                  "csod.com", "successfactors.com", "successfactors.eu", "sapsf.com", "sapsf.eu")
+
+
+def _employer(url: str) -> str:
+    """Whose application a link is: 'system#company' on a shared hiring system
+    ('eversource.wd1.myworkdayjobs.com/...' -> 'myworkdayjobs.com#eversource', 'jobs.lever.co/strada/1' ->
+    'lever.co#strada'), "" there when the link names no company, else the host."""
+    from .job_page import tenant
+    host = _host(url)
+    system = next((s for s in HIRING_SYSTEMS if host == s or host.endswith("." + s)), "")
+    if not system:
+        return host
+    parsed = urlparse(url)
+    company = tenant(url)
+    if system == "greenhouse.io" and company == "embed":         # boards.greenhouse.io/embed/job_app?for=acme
+        company = next((v for k, v in parse_qsl(parsed.query) if k == "for"), "")
+    return f"{system}#{company.lower()}" if company else ""
 
 
 def _same_site(a: str, b: str) -> bool:
     return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
+def _same_employer(a: str, b: str) -> bool:
+    """Two _employer() keys are the same company: equal, or one company's own site and its subdomain."""
+    if not a or not b:
+        return False
+    return a == b if "#" in a or "#" in b else _same_site(a, b)
 
 
 def _norm(text: str) -> str:
@@ -153,8 +179,11 @@ def start_questions(queued: list[dict], jobs: dict, store=None, profile: dict | 
     if not hosts:
         return []
 
-    def waiting_on(site: str) -> int:
-        return sum(1 for h in hosts if _same_site(h, site) or _family(h) == _family(site))
+    employers = [_employer(job.get("url") or "") for job in queued]
+
+    def waiting_on(employer: str) -> int:
+        """Queued jobs of that company (one company's question isn't every company's on its hiring system)."""
+        return sum(1 for e in employers if _same_employer(e, employer))
 
     def answered(text: str, field_type: str = "text") -> bool:
         if dates.own_answer(text, field_type, profile) is not None:
@@ -177,9 +206,9 @@ def start_questions(queued: list[dict], jobs: dict, store=None, profile: dict | 
         add(text, f"{suffix} sites ask every applicant about {about}", count)
     queued_urls = {job.get("url") for job in queued}
     for group in group_questions({u: j for u, j in (jobs or {}).items() if u not in queued_urls}, store):
-        sites = {_host(j["url"]) for j in group["jobs"]}
-        count = max((waiting_on(site) for site in sites if site), default=0)
-        add(group["question"], "another job on the same site is waiting for this answer", count,
+        companies = {_employer(j["url"]) for j in group["jobs"]}
+        count = max((waiting_on(company) for company in companies if company), default=0)
+        add(group["question"], "another job at the same company is waiting for this answer", count,
             group["section"], group["options"], group["field_type"])
     try:
         unanswered = store.qa_list(unanswered_only=True) if store is not None else []
@@ -189,8 +218,9 @@ def start_questions(queued: list[dict], jobs: dict, store=None, profile: dict | 
         if (row.get("answer") or "").strip():
             continue                    # a guess to check, not a question without an answer
         site = (row.get("source_domain") or "").lower().removeprefix("www.")
-        if site:
-            add(str(row.get("question") or ""), "this site asked it in an earlier run", waiting_on(site),
+        if site:      # a host only: on a shared hiring system that names no company, so it counts for none
+            add(str(row.get("question") or ""), "this site asked it in an earlier run",
+                waiting_on(_employer("https://" + site + "/")),
                 options=[o for o in (row.get("options") or "").splitlines() if o.strip()],
                 field_type=row.get("question_type") or "text")
     found.sort(key=lambda f: f["jobs"], reverse=True)

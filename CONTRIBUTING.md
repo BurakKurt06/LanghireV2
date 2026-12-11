@@ -29,7 +29,7 @@ This project follows a standard code of conduct. Be respectful, inclusive, and c
 
 | Tool | Version | Check | Install |
 |------|---------|-------|---------|
-| **Node.js** | 22.12+ (22.22+ for the website) | `node --version` | [nodejs.org](https://nodejs.org) |
+| **Node.js** | 22.22+ | `node --version` | [nodejs.org](https://nodejs.org) |
 | **npm** | comes with Node.js | `npm --version` | |
 | **Rust** | 1.77+ (MSVC toolchain on Windows) | `rustc --version` | [rustup.rs](https://rustup.rs) |
 | **uv** | latest | `uv --version` | [docs.astral.sh/uv](https://docs.astral.sh/uv/) |

@@ -225,7 +225,7 @@ blocking the application. The live 2Captcha service remains untested.
 
 ## Building from source
 
-Requires Node 22.22+ (also supports the website build), Rust (MSVC toolchain), Visual Studio Build Tools with the
+Requires Node 22.22+, Rust (MSVC toolchain), Visual Studio Build Tools with the
 **Desktop development with C++** workload, and `uv`.
 
 ```

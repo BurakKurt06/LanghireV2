@@ -100,7 +100,7 @@ and run in CI (`.github/workflows/test.yml`) on every push/PR for Windows x64.
 ```powershell
 uv python install 3.13      # the interpreter pyproject.toml requires (>=3.13)
 uv sync --locked            # .venv from uv.lock; --locked refuses to change the lock
-npm ci                      # Node 22.22+ recommended; also required by the website
+npm ci                      # Node 22.22+ recommended
                             # node_modules from package-lock.json
 ```
 
@@ -208,7 +208,6 @@ Dependency checks:
 ```powershell
 uv run --locked python scripts/audit-dependencies.py
 npm audit --audit-level=low
-npm --prefix website audit --audit-level=low
 ```
 
 The OSV report records pinned Python packages and the active Windows Cargo graph.
@@ -474,7 +473,7 @@ Primary patch references: [aiohttp cookie fix](https://github.com/aio-libs/aioht
 The refreshed Python/Rust audit checks 612 locked/active packages and reports
 zero unaccepted findings. Three advisory records remain under the two unchanged,
 expiring exceptions in `security/dependency-exceptions.json`: fxhash maintenance
-and rand's build-only legacy dependency. Root and website npm audits report zero.
+and rand's build-only legacy dependency. The npm audit reports zero.
 This is an audit result with explicit exceptions, not a zero-vulnerability proof.
 Final backend, browser, frontend and frozen-package results are in the latest
 CODEX_RESPONSE.md section. The frozen verifier also checks patched package code,

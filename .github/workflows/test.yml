@@ -87,13 +87,6 @@ jobs:
       - name: Desktop dependency audit
         run: npm audit --audit-level=low
 
-      - name: Website dependency audit and build
-        working-directory: website
-        run: |
-          npm ci
-          npm audit --audit-level=low
-          npm run build
-
       # ── Integration Tests (Source) ───────────────────────────────────
       - name: Run integration tests (source)
         env:
