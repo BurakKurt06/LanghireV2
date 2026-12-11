@@ -4,6 +4,7 @@ The browser-use Agent is replaced by a fake that records its constructor
 arguments, so these run without a browser or an LLM.
 """
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -426,7 +427,10 @@ def test_settings_saved_after_startup_are_used(run, monkeypatch, tmp_path):
     _, kwargs, _ = run()
     # The resume, and where a required cover letter would be written (decision 6: written even when
     # the "Fill cover-letter boxes" switch is off).
-    assert kwargs["available_file_paths"][0] == new_resume and len(kwargs["available_file_paths"]) == 2
+    # The app's checked copy of that resume (same file name, same bytes; audit S1-02 / copies).
+    uploaded = Path(kwargs["available_file_paths"][0])
+    assert uploaded.name == "new.pdf" and uploaded.read_bytes() == Path(new_resume).read_bytes()
+    assert "documents" in uploaded.parts and len(kwargs["available_file_paths"]) == 2
     assert kwargs["available_file_paths"][1].endswith(".pdf") and "cover_letters" in kwargs["available_file_paths"][1]
     assert kwargs["sensitive_data"]["account_email"] == "new-login@example.com"
     assert kwargs["sensitive_data"]["password"] == "brand-new-password"
@@ -926,7 +930,10 @@ def test_documents_and_workday_step_limit(run, monkeypatch, tmp_path):
     doc.write_bytes(b"%PDF-1.4")
     _settings(monkeypatch, other_documents=[{"label": "Transcript", "path": str(doc)}, {"label": "Gone", "path": "C:/nope.pdf"}])
     _, kwargs, _ = run(url="https://acme.wd1.myworkdayjobs.com/Acme/job/X/Intern_1")
-    assert str(doc) in kwargs["available_file_paths"] and "C:/nope.pdf" not in kwargs["available_file_paths"]
+    offered = [Path(p) for p in kwargs["available_file_paths"]]
+    # The app's checked copy of the transcript is offered (same name); the missing one isn't.
+    assert any(p.name == "transcript.pdf" and "documents" in p.parts for p in offered)
+    assert "C:/nope.pdf" not in kwargs["available_file_paths"]
     assert "- Transcript: " in kwargs["task"] and "maximum of 100 steps" in kwargs["task"]
 
 

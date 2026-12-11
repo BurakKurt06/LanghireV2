@@ -18,7 +18,6 @@ import {
   launchLogin,
   type BulkAddResult,
 } from "../../lib/api";
-import { trackEvent } from "../../lib/analytics";
 import type { FilteredJob, JobSearchPrefs, PluginConfig, SavedSearch } from "../../lib/types";
 import LogLine from "../../components/LogLine";
 import AutomationDialog from "../../components/AutomationDialog";
@@ -194,7 +193,6 @@ export default function CollectTab({ onJobsChanged }: CollectTabProps) {
         .then((s) => {
           if (!active) return;
           if (wasRunning && !s.running) {
-            trackEvent("collection_completed", { jobs_collected: s.collected || 0 });
             onJobsChanged();
             loadLeftOut();
           }
@@ -240,12 +238,6 @@ export default function CollectTab({ onJobsChanged }: CollectTabProps) {
       if (res.success) {
         setCollecting(true);
         setCollectLog([t("collector.startingCollection")]);
-        trackEvent("collection_started", {
-          has_title: Boolean(collectTitle),
-          max_jobs: collectMaxJobs || "unlimited",
-          source: collectSources.join(","),
-          mode: search.mode,
-        });
       } else {
         alert(res.message);
       }

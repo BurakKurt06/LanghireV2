@@ -24,7 +24,7 @@ class ApplyRequest(BaseModel):
     mode: Literal["easy", "external", "all"] = "easy"
     limit: Optional[int] = Field(default=None, ge=1, le=500)
     # None: the number set in Settings (Agent Settings → Jobs at the same time).
-    workers: Optional[int] = Field(default=None, ge=1, le=4)  # 4 = core.config.MAX_PARALLEL_JOBS
+    workers: Optional[int] = Field(default=None, ge=1, le=16)  # 16 = core.config.MAX_PARALLEL_JOBS
     job_url: Optional[str] = None
     job_urls: Optional[list[str]] = Field(default=None, description="Specific job URLs to apply to (batch apply)")
     acknowledge_unknown: bool = Field(default=False, strict=True,

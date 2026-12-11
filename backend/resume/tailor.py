@@ -602,12 +602,19 @@ async def tailor_resume(
     """
     settings = load_settings()
     resume_path = settings.get("resume_path", "")
-    if not resume_path or not Path(resume_path).exists():
+    try:
+        from core.documents import resume_file
+    except ImportError:
+        from backend.core.documents import resume_file
+    # The app's checked copy (refreshed when the original changed): the original path stays the
+    # resume's identity in the fingerprint below.
+    readable = resume_file(settings) if resume_path else ""
+    if not resume_path or not readable:
         raise FileNotFoundError("No resume PDF configured or file not found")
 
     # The bytes read here are the ones tailored and fingerprinted: a resume replaced while the AI
     # works is never certified as the source of this copy (review R09).
-    source_bytes = Path(resume_path).read_bytes()
+    source_bytes = Path(readable).read_bytes()
     source_sha256 = hashlib.sha256(source_bytes).hexdigest()
     doc = fitz.open(stream=source_bytes, filetype="pdf")
     sections = _extract_sections(doc)

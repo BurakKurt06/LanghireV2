@@ -2,9 +2,13 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { Search, Trash2, Merge, Sparkles, Zap, HelpCircle, X } from "lucide-react";
 import { getQAList, getQAStats, updateQA, deleteQA, mergeQA, autoSquashQA, smartSquashQA, apiErrorMessage } from "../lib/api";
 import DefaultAnswers from "../components/DefaultAnswers";
-import { trackEvent } from "../lib/analytics";
 import type { QAEntry, QAStats } from "../lib/types";
 import { useTranslation } from "react-i18next";
+import { ListSkeleton, ShowMoreButton } from "../components/ui";
+import { useShowMore } from "../hooks/useShowMore";
+
+/** How long typing must pause before the Q&A search is sent. */
+const SEARCH_DEBOUNCE_MS = 300;
 
 export default function QA() {
   const { t } = useTranslation("qa");
@@ -21,21 +25,33 @@ export default function QA() {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // The search goes to the server once typing pauses (not on every key), and an answer that
+  // arrives after a newer search was sent is dropped (fast typing showed older results last).
+  const [searchSent, setSearchSent] = useState(search);
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchSent(search), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const latestLoad = useRef(0);
   const fetchData = useCallback(async () => {
+    const load = ++latestLoad.current;
     try {
       const [qs, st] = await Promise.all([
-        getQAList({ search, unanswered: filter === "unanswered" }),
+        getQAList({ search: searchSent, unanswered: filter === "unanswered" }),
         getQAStats(),
       ]);
+      if (load !== latestLoad.current) return;
       setQuestions(qs);
       setStats(st);
       setError(null);
     } catch (e) {
+      if (load !== latestLoad.current) return;
       setError(e instanceof Error ? e.message : t("error.loadFailed"));
     } finally {
-      setLoading(false);
+      if (load === latestLoad.current) setLoading(false);
     }
-  }, [search, filter, t]);
+  }, [searchSent, filter, t]);
+  const { visible: shownQuestions, hidden: hiddenQuestions, showMore: showMoreQuestions } = useShowMore(questions);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -54,7 +70,6 @@ export default function QA() {
     // Saved answers are the user's own: the label and the "to check" count follow at once.
     setQuestions(prev => prev.map(q => q.id === id ? { ...q, answer, source: "user", basis: "" } : q));
     getQAStats().then(setStats).catch(() => {});
-    trackEvent("qa_answer_updated");
     return true;
   };
 
@@ -93,7 +108,6 @@ export default function QA() {
       const res = await smartSquashQA();
       fetchData();
       showToast(res.merged > 0 ? t("toast.smartSquashResult", { count: res.merged }) : t("toast.noSemanticDuplicates"));
-      trackEvent("qa_smart_squash", { merged: res.merged });
     } catch (e) {
       showToast(e instanceof Error ? e.message : t("toast.smartSquashFailed"));
     }
@@ -101,11 +115,7 @@ export default function QA() {
   };
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
+    return <ListSkeleton rows={6} />;
   }
 
   return (
@@ -194,7 +204,7 @@ export default function QA() {
         </div>
       ) : (
         <div className="space-y-3">
-          {questions.map(q => (
+          {shownQuestions.map(q => (
             <QACard
               key={q.id}
               entry={q}
@@ -206,6 +216,7 @@ export default function QA() {
               isMergeSource={mergeSource?.id === q.id}
             />
           ))}
+          <ShowMoreButton hidden={hiddenQuestions} onClick={showMoreQuestions} />
         </div>
       )}
 

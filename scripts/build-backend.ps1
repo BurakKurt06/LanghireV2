@@ -35,8 +35,6 @@ uv run --locked python -m PyInstaller `
   --hidden-import uvicorn.protocols.http.h11_impl `
   --hidden-import uvicorn.protocols.websockets.auto `
   --hidden-import fastapi `
-  --hidden-import langchain_openai `
-  --hidden-import langchain_aws `
   --hidden-import browser_use `
   --hidden-import browser_use.agent `
   --hidden-import browser_use.browser `

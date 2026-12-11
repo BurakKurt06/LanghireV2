@@ -21,7 +21,6 @@ import {
   getRunsWithLogs,
 } from "../lib/api";
 import { SECRET_MASK } from "../lib/secrets";
-import { setTelemetryEnabled } from "../lib/analytics";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import packageJson from "../../package.json";
 
@@ -45,11 +44,10 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k, i18n: { changeLanguage: vi.fn() } }),
 }));
 
-vi.mock("../lib/analytics", () => ({
-  setTelemetryEnabled: vi.fn(),
-}));
 
-vi.mock("../lib/api", () => ({
+vi.mock("../lib/api", async () => ({
+  // The real one: a save refused by the backend shows the backend's own reason.
+  apiErrorMessage: (await vi.importActual<typeof import("../lib/api")>("../lib/api")).apiErrorMessage,
   getAuthStatus: vi.fn(async () => ({ linkedin: { logged_in: false }, gmail: { logged_in: true } })),
   launchLogin: vi.fn(),
   getSettings: vi.fn(),
@@ -103,7 +101,6 @@ const mockTogglePlugin = vi.mocked(togglePlugin);
 const mockRemovePlugin = vi.mocked(removePlugin);
 const mockImportPlugin = vi.mocked(importPlugin);
 const mockGetBrowsers = vi.mocked(getBrowsers);
-const mockSetTelemetry = vi.mocked(setTelemetryEnabled);
 const mockOpenDialog = vi.mocked(openDialog);
 const mockGetProfile = vi.mocked(getProfile);
 const mockSaveProfile = vi.mocked(patchProfile);  // Settings saves its profile fields (PATCH)
@@ -249,12 +246,17 @@ describe("SettingsPage", () => {
     expect(screen.getByText("Built-in")).toBeInTheDocument();
   });
 
-  it("sets how many jobs run at the same time (1 by default, up to 4)", async () => {
+  it("sets how many jobs run at the same time (1 by default, up to 16)", async () => {
     const user = userEvent.setup();
     renderSettings();
     const select = await screen.findByLabelText("Jobs at the same time");
     expect(select).toHaveValue("1");
-    expect([...(select as HTMLSelectElement).options].map((o) => o.value)).toEqual(["1", "2", "3", "4"]);
+    expect([...(select as HTMLSelectElement).options].map((o) => o.value))
+      .toEqual(Array.from({ length: 16 }, (_, i) => String(i + 1)));
+    await user.selectOptions(select, "16");
+    await waitFor(() =>
+      expect(mockSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ parallel_jobs: 16 })),
+    );
     await user.selectOptions(select, "3");
     await waitFor(() =>
       expect(mockSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ parallel_jobs: 3 })),
@@ -308,6 +310,18 @@ describe("SettingsPage", () => {
     expect(mockSaveSettings.mock.lastCall![0].parallel_jobs).toBe(2);
   });
 
+  it("a save the backend refuses shows the backend's reason (a document that isn't what its name says)", async () => {
+    mockSaveSettings.mockRejectedValue(new Error(
+      'API Error 400: {"error": {"code": "invalid_settings", "message": "Transcript: transcript.pdf isn\'t really a PDF file."}}'));
+    const user = userEvent.setup();
+    renderSettings();
+    await screen.findByDisplayValue("/home/me/resume.pdf");
+
+    await user.selectOptions(screen.getByLabelText("Jobs at the same time"), "2");
+    expect(await screen.findByText("Transcript: transcript.pdf isn't really a PDF file.")).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("Not saved");
+  });
+
   it("shows an error banner when saving fails", async () => {
     mockSaveSettings.mockRejectedValue(new Error("boom"));
     const user = userEvent.setup();
@@ -336,15 +350,16 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("status", { name: "Save status" })).toHaveTextContent("All changes saved");
   });
 
-  it("toggles telemetry and updates the analytics module", async () => {
+  it("the crash-report switch remembers the choice (no usage analytics)", async () => {
     const user = userEvent.setup();
     renderSettings("appearance");
     await screen.findByDisplayValue("/home/me/resume.pdf");
 
-    const telemetryToggle = screen.getByRole("switch", { name: "Usage Analytics" });
+    expect(screen.queryByRole("switch", { name: "Usage Analytics" })).not.toBeInTheDocument();
+    const telemetryToggle = screen.getByRole("switch", { name: "Crash reports" });
     expect(telemetryToggle).toBeChecked();
     await user.click(telemetryToggle);
-    expect(mockSetTelemetry).toHaveBeenCalledWith(false);
+    expect(localStorage.getItem("langhire_telemetry")).toBe("false");
   });
 
   it("toggles a plugin on/off via the API", async () => {

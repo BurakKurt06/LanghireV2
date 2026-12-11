@@ -43,6 +43,8 @@ resumes/
 
 # Fonts (redistributable but large)
 fonts/
+# ...except the app's own font, which ships inside the app (no Google Fonts download; 30 KB)
+!src/assets/fonts/
 
 # Lock files (runtime file locks; uv.lock is the dependency lock that CI installs from, so it's kept)
 jobs.json.lock

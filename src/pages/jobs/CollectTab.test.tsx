@@ -17,14 +17,12 @@ import {
   keepFilteredJob,
   launchLogin,
 } from "../../lib/api";
-import { trackEvent } from "../../lib/analytics";
 
 // i18n: identity translator so assertions can use raw keys.
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k, i18n: { changeLanguage: vi.fn() } }),
 }));
 
-vi.mock("../../lib/analytics", () => ({ trackEvent: vi.fn() }));
 
 vi.mock("../../lib/api", () => ({
   startJobCollection: vi.fn(),
@@ -52,7 +50,6 @@ const mockGetProfile = vi.mocked(getProfile);
 const mockAddJob = vi.mocked(addJob);
 const mockAddJobsBulk = vi.mocked(addJobsBulk);
 const mockGetSettings = vi.mocked(getSettings);
-const mockTrackEvent = vi.mocked(trackEvent);
 const mockGetSaved = vi.mocked(getSavedSearches);
 const mockSaveSaved = vi.mocked(saveSavedSearches);
 const mockGetFiltered = vi.mocked(getFilteredJobs);
@@ -191,10 +188,6 @@ describe("CollectTab", () => {
     await waitFor(() =>
       expect(mockStart).toHaveBeenCalledWith("Engineer", 20, "linkedin", {}, ["linkedin"],
         expect.objectContaining({ mode: "quick" })),
-    );
-    expect(mockTrackEvent).toHaveBeenCalledWith(
-      "collection_started",
-      expect.objectContaining({ source: "linkedin" }),
     );
   });
 

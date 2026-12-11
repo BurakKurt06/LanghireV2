@@ -243,9 +243,18 @@ def test_every_automation_browser_really_starts_with_the_guards(monkeypatch, ins
     assert "--proxy-server=" not in launch and "--host-resolver-rules" not in launch
 
 
-@pytest.mark.parametrize("value, expected", [(None, 1), (0, 1), (1, 1), (3, 3), (4, 4), (9, 4), ("2", 2), ("x", 1)])
-def test_parallel_jobs_is_1_to_4(value, expected):
+@pytest.mark.parametrize("value, expected", [(None, 1), (0, 1), (1, 1), (3, 3), (4, 4), (9, 9), (16, 16), (17, 16),
+                                             (99, 16), ("2", 2), ("x", 1)])
+def test_parallel_jobs_is_1_to_16(value, expected):
     assert shared_config.parallel_jobs({"parallel_jobs": value}) == expected
+
+
+def test_start_accepts_up_to_16_workers():
+    from pydantic import ValidationError
+    from backend.models import ApplyRequest
+    assert ApplyRequest(workers=16).workers == 16
+    with pytest.raises(ValidationError):
+        ApplyRequest(workers=17)
 
 
 def test_each_worker_after_the_first_gets_its_own_profile(monkeypatch, installed):

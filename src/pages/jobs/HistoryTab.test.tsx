@@ -23,7 +23,6 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k, i18n: { changeLanguage: vi.fn() } }),
 }));
 
-vi.mock("../../lib/analytics", () => ({ trackEvent: vi.fn() }));
 
 vi.mock("../../lib/api", () => ({
   stopApplying: vi.fn(),

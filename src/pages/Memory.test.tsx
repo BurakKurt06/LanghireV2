@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import Memory from "./Memory";
 import {
@@ -11,7 +11,6 @@ import {
   decayMemories,
   exportMemories,
 } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
 import type { DomainInfo, Memory as MemoryType } from "../lib/types";
 
 vi.mock("react-i18next", () => ({
@@ -22,8 +21,6 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 
-vi.mock("../lib/analytics", () => ({ trackEvent: vi.fn() }));
-vi.mock("../lib/perf", () => ({ markStart: vi.fn(), measureAndTrack: vi.fn() }));
 
 vi.mock("../lib/api", () => ({
   getMemoryStats: vi.fn(),
@@ -42,7 +39,6 @@ const mockSearchMemories = vi.mocked(searchMemories);
 const mockCleanupMemories = vi.mocked(cleanupMemories);
 const mockDecayMemories = vi.mocked(decayMemories);
 const mockExportMemories = vi.mocked(exportMemories);
-const mockTrackEvent = vi.mocked(trackEvent);
 
 const domains: DomainInfo[] = [
   {
@@ -145,6 +141,23 @@ describe("Memory page", () => {
     expect(mockSearchMemories).toHaveBeenCalledWith("phone");
   });
 
+  it("a search answer arriving after a newer domain click doesn't replace that domain's memories", async () => {
+    let answerSearch: (v: unknown) => void = () => {};
+    mockSearchMemories.mockImplementation(() => new Promise((resolve) => { answerSearch = resolve; }) as never);
+    const user = userEvent.setup();
+    render(<Memory />);
+    await screen.findByText("greenhouse.io");
+
+    await user.type(screen.getByPlaceholderText("search.placeholder"), "phone");
+    await user.click(screen.getByRole("button", { name: "search.button" }));
+    await user.click(screen.getByText("greenhouse.io"));
+    expect(await screen.findByText("Click the apply button.")).toBeInTheDocument();
+
+    await act(async () => { answerSearch([makeMemory({ id: 9, content: "Late search hit." })]); });
+    expect(screen.queryByText("Late search hit.")).not.toBeInTheDocument();
+    expect(screen.getByText("Click the apply button.")).toBeInTheDocument();
+  });
+
   it("decay action confirms, calls API, and tracks the event", async () => {
     const user = userEvent.setup();
     render(<Memory />);
@@ -153,7 +166,6 @@ describe("Memory page", () => {
     await user.click(screen.getByRole("button", { name: /actions\.decay/ }));
 
     await waitFor(() => expect(mockDecayMemories).toHaveBeenCalledWith(30));
-    expect(mockTrackEvent).toHaveBeenCalledWith("memory_decay", { affected: 4 });
   });
 
   it("cleanup action confirms, calls API, and tracks the event", async () => {
@@ -164,7 +176,6 @@ describe("Memory page", () => {
     await user.click(screen.getByRole("button", { name: /actions\.cleanup/ }));
 
     await waitFor(() => expect(mockCleanupMemories).toHaveBeenCalled());
-    expect(mockTrackEvent).toHaveBeenCalledWith("memory_cleanup", { deleted: 2 });
   });
 
   it("export action fetches memories and tracks the event", async () => {
@@ -182,7 +193,6 @@ describe("Memory page", () => {
     await user.click(screen.getByRole("button", { name: /actions\.export/ }));
 
     await waitFor(() => expect(mockExportMemories).toHaveBeenCalled());
-    expect(mockTrackEvent).toHaveBeenCalledWith("memory_export", { count: 1 });
     expect(createUrl).toHaveBeenCalled();
   });
 

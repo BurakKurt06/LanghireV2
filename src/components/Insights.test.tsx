@@ -80,7 +80,8 @@ describe("Insights (lower half of the Dashboard)", () => {
     render(<Insights />);
     await screen.findByText("By status");
     const params = mockGetJobs.mock.calls[0][0]!;
-    expect(params.limit).toBeGreaterThanOrEqual(1_000_000);
+    // The largest page the backend allows (it now refuses bigger ones; audit S2-05).
+    expect(params.limit).toBe(10_000);
     expect(params.fields).toEqual(expect.arrayContaining(["status", "applied_at"]));
   });
 });

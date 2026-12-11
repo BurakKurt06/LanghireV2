@@ -211,6 +211,8 @@ export interface Job {
   screenshot_at?: string | null;
   error?: string;
   description?: string;
+  /** In a summary list (no description loaded): whether the job has posting text. */
+  has_description?: boolean;
   tailored_resume_path?: string;
   /** The user's note for the agent, used on the next attempt. */
   user_note?: string;

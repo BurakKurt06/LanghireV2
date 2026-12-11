@@ -19,7 +19,6 @@ import type { JobStats } from "../../lib/types";
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k, i18n: { changeLanguage: vi.fn() } }),
 }));
-vi.mock("../../lib/perf", () => ({ markStart: vi.fn(), measureAndTrack: vi.fn() }));
 vi.mock("../../lib/api", () => ({
   getJobs: vi.fn(),
   startApplying: vi.fn(),

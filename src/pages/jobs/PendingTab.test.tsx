@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import PendingTab from "./PendingTab";
 import {
   getJobs,
+  getJobDetail,
   startApplying,
   getApplyStatus,
   generateCoverLetter,
@@ -42,14 +43,10 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k, i18n: { changeLanguage: vi.fn() } }),
 }));
 
-// perf -> analytics; stub perf to avoid analytics side effects in tests.
-vi.mock("../../lib/perf", () => ({
-  markStart: vi.fn(),
-  measureAndTrack: vi.fn(),
-}));
 
 vi.mock("../../lib/api", () => ({
   getJobs: vi.fn(),
+  getJobDetail: vi.fn(),
   startApplying: vi.fn(),
   getApplyStatus: vi.fn(),
   generateCoverLetter: vi.fn(),
@@ -72,6 +69,7 @@ vi.mock("../../lib/api", () => ({
 }));
 
 const mockGetJobs = vi.mocked(getJobs);
+const mockGetJobDetail = vi.mocked(getJobDetail);
 const mockStartApplying = vi.mocked(startApplying);
 const mockGetApplyStatus = vi.mocked(getApplyStatus);
 const mockGenerateCoverLetter = vi.mocked(generateCoverLetter);
@@ -171,14 +169,58 @@ describe("PendingTab", () => {
     expect(await screen.findByText("emptyState.noJobsYet")).toBeInTheDocument();
   });
 
-  it("filters out applied jobs when no status filter is set", async () => {
-    mockGetJobs.mockResolvedValue([
-      structuredClone(pendingJob),
-      { ...structuredClone(pendingJob), url: "u2", title: "Applied One", status: "applied" },
-    ] as never);
+  it("asks the server to leave out applied jobs (before its page limit) and posting texts", async () => {
+    mockGetJobs.mockResolvedValue([structuredClone(pendingJob)] as never);
     render(<PendingTab onJobsChanged={onJobsChanged} stats={stats} />);
     expect(await screen.findByText("Backend Engineer")).toBeInTheDocument();
-    expect(screen.queryByText("Applied One")).not.toBeInTheDocument();
+    expect(mockGetJobs).toHaveBeenCalledWith(expect.objectContaining({ excludeStatus: "applied", summary: true, limit: 10_000 }));
+    expect(mockGetJobs.mock.calls[0][0]).not.toHaveProperty("status");
+  });
+
+  it("draws 50 jobs at first and the rest on Show more", async () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({
+      ...structuredClone(pendingJob), url: `https://jobs.example/${i}`, title: `Job number ${i}`,
+      collected_at: `2026-11-01T00:00:${String(i % 60).padStart(2, "0")}Z`,
+    }));
+    mockGetJobs.mockResolvedValue(many as never);
+    const user = userEvent.setup();
+    render(<PendingTab onJobsChanged={onJobsChanged} stats={stats} />);
+    await screen.findAllByText(/^Job number /);
+    expect(screen.getAllByText(/^Job number /)).toHaveLength(50);
+    await user.click(screen.getByRole("button", { name: /Show 50 more \(70 not shown\)/ }));
+    expect(screen.getAllByText(/^Job number /)).toHaveLength(100);
+    await user.click(screen.getByRole("button", { name: /Show 20 more \(20 not shown\)/ }));
+    expect(screen.getAllByText(/^Job number /)).toHaveLength(120);
+    expect(screen.queryByRole("button", { name: /more \(/ })).not.toBeInTheDocument();
+  });
+
+  it("an older answer arriving after a newer search is dropped", async () => {
+    let answerFirst: (jobs: unknown) => void = () => {};
+    mockGetJobs
+      .mockImplementationOnce(() => new Promise((resolve) => { answerFirst = resolve; }) as never)
+      .mockResolvedValueOnce([{ ...structuredClone(pendingJob), title: "Newest result" }] as never);
+    const user = userEvent.setup();
+    render(<PendingTab onJobsChanged={onJobsChanged} stats={stats} />);
+    await user.type(screen.getByPlaceholderText("searchPlaceholder"), "new");
+    await user.click(screen.getByRole("button", { name: "search" }));
+    expect(await screen.findByText("Newest result")).toBeInTheDocument();
+    await act(async () => { answerFirst([{ ...structuredClone(pendingJob), title: "Stale result" }]); });
+    expect(screen.queryByText("Stale result")).not.toBeInTheDocument();
+    expect(screen.getByText("Newest result")).toBeInTheDocument();
+  });
+
+  it("a cover letter for a job listed without its text loads that job's text first", async () => {
+    const summary = { ...structuredClone(pendingJob), description: undefined, has_description: true };
+    mockGetJobs.mockResolvedValue([summary] as never);
+    mockGetJobDetail.mockResolvedValue({ ...structuredClone(pendingJob), description: "Full posting text" } as never);
+    mockGenerateCoverLetter.mockResolvedValue({ success: true, cover_letter: "Dear team" } as never);
+    const user = userEvent.setup();
+    render(<PendingTab onJobsChanged={onJobsChanged} stats={stats} />);
+    await screen.findByText("Backend Engineer");
+    await user.click(screen.getAllByRole("button", { name: /jobItem\.coverLetter/ })[0]);
+    await waitFor(() => expect(mockGetJobDetail).toHaveBeenCalledWith(pendingJob.url));
+    await waitFor(() => expect(mockGenerateCoverLetter).toHaveBeenCalledWith(
+      "Full posting text", pendingJob.title, pendingJob.company));
   });
 
   it("opens the apply confirm dialog and starts a single apply on confirm", async () => {

@@ -214,8 +214,9 @@ def _load_settings_file() -> dict:
     })
 
 
-# Applications running at the same time (Settings → Agent Settings).
-MAX_PARALLEL_JOBS = 4
+# Applications running at the same time (Settings → Agent Settings). Up to 16 (user, 2026-12-10):
+# each one is a browser of its own (about 1 GB of memory), so the computer sets the practical number.
+MAX_PARALLEL_JOBS = 16
 
 
 def clamp_parallel_jobs(value) -> int:

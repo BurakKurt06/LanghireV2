@@ -14,7 +14,6 @@ import {
   getDefaultAnswers,
   setDefaultAnswer,
 } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
 import type { QAEntry } from "../lib/types";
 
 // One t for every render, as react-i18next gives: a new one each render made the page fetch its
@@ -25,7 +24,6 @@ vi.mock("react-i18next", () => {
   return { useTranslation: () => ({ t, i18n }) };
 });
 
-vi.mock("../lib/analytics", () => ({ trackEvent: vi.fn() }));
 
 vi.mock("../lib/api", async (importOriginal) => ({
   apiErrorMessage: (await importOriginal<typeof import("../lib/api")>()).apiErrorMessage,
@@ -47,7 +45,6 @@ const mockDeleteQA = vi.mocked(deleteQA);
 const mockMergeQA = vi.mocked(mergeQA);
 const mockAutoSquashQA = vi.mocked(autoSquashQA);
 const mockSmartSquashQA = vi.mocked(smartSquashQA);
-const mockTrackEvent = vi.mocked(trackEvent);
 
 const DEFAULTS = [
   { id: "worked_here", question: "Have you worked for this company before?", answer: "No", default: "No", changed: false },
@@ -309,6 +306,27 @@ describe("QA page", () => {
         expect.objectContaining({ search: "salary" }),
       ),
     );
+    // Once typing pauses, not once per key: no request for "s", "sa", "sal", ...
+    const searched = mockGetQAList.mock.calls.map(([p]) => p?.search ?? "");
+    expect(searched.filter((s) => s && s !== "salary")).toEqual([]);
+  });
+
+  it("an older search answer arriving after a newer one is dropped", async () => {
+    const answers: Array<(v: unknown) => void> = [];
+    render(<QA />);
+    await screen.findByText("Why do you want this job?");
+    mockGetQAList.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }) as never);
+    const user = userEvent.setup();
+    await user.type(screen.getByPlaceholderText("searchPlaceholder"), "old");
+    await waitFor(() => expect(answers).toHaveLength(1));
+    await user.clear(screen.getByPlaceholderText("searchPlaceholder"));
+    await user.type(screen.getByPlaceholderText("searchPlaceholder"), "new");
+    await waitFor(() => expect(answers.length).toBeGreaterThanOrEqual(2));
+    await act(async () => { answers[answers.length - 1]([makeEntry({ id: 21, question: "Newest question?" })]); });
+    expect(await screen.findByText("Newest question?")).toBeInTheDocument();
+    await act(async () => { answers[0]([makeEntry({ id: 20, question: "Stale question?" })]); });
+    expect(screen.queryByText("Stale question?")).not.toBeInTheDocument();
+    expect(screen.getByText("Newest question?")).toBeInTheDocument();
   });
 
   it("editing an answer debounce-saves via updateQA", async () => {
@@ -323,7 +341,6 @@ describe("QA page", () => {
       () => expect(mockUpdateQA).toHaveBeenCalledWith(1, expect.stringContaining("Because I love it.!")),
       { timeout: 2000 },
     );
-    expect(mockTrackEvent).toHaveBeenCalledWith("qa_answer_updated");
   });
 
   it("correcting a guess makes it your answer and refreshes the counts", async () => {
@@ -489,7 +506,6 @@ describe("QA page", () => {
     await user.click(screen.getByRole("button", { name: /actions\.smartSquash/ }));
 
     await waitFor(() => expect(mockSmartSquashQA).toHaveBeenCalled());
-    expect(mockTrackEvent).toHaveBeenCalledWith("qa_smart_squash", { merged: 1 });
   });
 
   it("merge flow: starting merge shows a banner; picking a target calls mergeQA", async () => {

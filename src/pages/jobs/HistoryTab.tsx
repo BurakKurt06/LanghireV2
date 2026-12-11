@@ -28,8 +28,10 @@ import {
   exportJobsCsv,
   saveJobsCsv,
 } from "../../lib/api";
-import { trackEvent } from "../../lib/analytics";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { ListSkeleton, ShowMoreButton } from "../../components/ui";
+import { useShowMore } from "../../hooks/useShowMore";
+import { JOBS_PAGE_MAX } from "../../lib/jobLimits";
 import LogLine from "../../components/LogLine";
 import InboxBadge from "../../components/InboxBadge";
 import { useTranslation } from "react-i18next";
@@ -60,6 +62,7 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
 
   // Applied jobs state
   const [appliedJobs, setAppliedJobs] = useState<AppliedJobRow[]>([]);
+  const { visible: shownRows, hidden: hiddenRows, showMore: showMoreRows } = useShowMore(appliedJobs);
   const [expandedUrl, setExpandedUrl] = useState<string | null>(null);
   const [resumePath, setResumePath] = useState<string>("");
 
@@ -78,8 +81,9 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
   async function loadAppliedJobs() {
     try {
       const [applied, failed, metrics, settings] = await Promise.all([
-        getJobs({ status: "applied" }),
-        getJobs({ status: "failed" }),
+        // Every applied/failed job (the default of 500 hid older ones), without posting texts.
+        getJobs({ status: "applied", limit: JOBS_PAGE_MAX, summary: true }),
+        getJobs({ status: "failed", limit: JOBS_PAGE_MAX, summary: true }),
         getMetricRuns(200),
         getSettings(),
       ]);
@@ -126,7 +130,6 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
         .then((s) => {
           if (active) {
             if (!s.running) {
-              trackEvent("apply_completed", { failed: Boolean(s.error) });
               loadAppliedJobs();
               onJobsChanged();
             }
@@ -207,7 +210,6 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         setExportMessage({ text: t("controls.exportDownloaded"), error: false });
       }
-      trackEvent("jobs_exported_csv");
     } catch (e) {
       setExportMessage({
         text: t("controls.exportFailed", { error: e instanceof Error ? e.message : String(e) }),
@@ -246,11 +248,7 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
   };
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-48">
-        <Loader2 className="w-8 h-8 animate-spin text-primary" />
-      </div>
-    );
+    return <ListSkeleton />;
   }
 
   return (
@@ -331,7 +329,7 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
           )}
 
           <div className="divide-y divide-border rounded-xl border border-border overflow-hidden">
-            {appliedJobs.map((row) => {
+            {shownRows.map((row) => {
               const isExpanded = expandedUrl === row.job.url;
               const isSuccess = row.job.status === "applied";
 
@@ -559,6 +557,7 @@ export default function HistoryTab({ onJobsChanged }: HistoryTabProps) {
               );
             })}
           </div>
+          <ShowMoreButton hidden={hiddenRows} onClick={showMoreRows} />
         </div>
       )}
 

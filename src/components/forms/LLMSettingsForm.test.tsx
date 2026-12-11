@@ -13,16 +13,12 @@ import {
   chatGPTLogout,
   getChatGPTModels,
 } from "../../lib/api";
-import { trackEvent } from "../../lib/analytics";
 
 // i18n: identity translator so assertions can use raw keys.
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k }),
 }));
 
-vi.mock("../../lib/analytics", () => ({
-  trackEvent: vi.fn(),
-}));
 
 vi.mock("../../lib/api", () => ({
   getLLMSettings: vi.fn(),
@@ -41,7 +37,6 @@ const mockSaveLLMSettings = vi.mocked(saveLLMSettings);
 const mockTestLLMConnection = vi.mocked(testLLMConnection);
 const mockFetchOllamaModels = vi.mocked(fetchOllamaModels);
 const mockFetchProviderModels = vi.mocked(fetchProviderModels);
-const mockTrackEvent = vi.mocked(trackEvent);
 const mockStartChatGPTLogin = vi.mocked(startChatGPTLogin);
 const mockGetChatGPTStatus = vi.mocked(getChatGPTStatus);
 const mockChatGPTLogout = vi.mocked(chatGPTLogout);
@@ -121,9 +116,6 @@ describe("LLMSettingsForm", () => {
         expect.objectContaining({ provider: "openai" }),
       ),
     );
-    expect(mockTrackEvent).toHaveBeenCalledWith("llm_provider_configured", {
-      provider: "openai",
-    });
   });
 
   it("debounce-saves api key edits (autosave path)", async () => {
@@ -297,6 +289,19 @@ describe("LLMSettingsForm", () => {
       // Switch to access/secret key auth.
       await user.click(screen.getByRole("button", { name: "labels.accessKeySecretKey" }));
       expect(await screen.findByPlaceholderText("AKIA...")).toBeInTheDocument();
+    });
+
+    it("warns when an AI server address is plain http on another computer (key and data unencrypted)", async () => {
+      const user = userEvent.setup();
+      render(<LLMSettingsForm />);
+      await screen.findByText("selectProvider");
+      await user.click(screen.getByRole("radio", { name: /providers\.openaiCompatible|providers\.openai_compatible/ }));
+      const address = await screen.findByPlaceholderText("https://api.together.xyz/v1");
+      await user.type(address, "http://192.168.1.20:1234/v1");
+      expect(await screen.findByRole("alert")).toHaveTextContent("openaiCompatible.plainHttpWarning");
+      await user.clear(address);
+      await user.type(address, "http://localhost:1234/v1");
+      await waitFor(() => expect(screen.queryByText("openaiCompatible.plainHttpWarning")).not.toBeInTheDocument());
     });
 
     it("ollama: shows a model dropdown when models are discovered", async () => {

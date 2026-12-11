@@ -225,11 +225,13 @@ class TestAppSettings:
         assert "resume_path" in body
         assert "blocked_domains" in body
 
-    def test_settings_roundtrip(self, auth_client):
-        settings = {"resume_path": "/tmp/resume.pdf", "blocked_domains": ["spam.com"]}
+    def test_settings_roundtrip(self, auth_client, tmp_path):
+        resume = tmp_path / "resume.pdf"   # a real PDF: a path to nothing is refused (audit S1-02)
+        resume.write_bytes(b"%PDF-1.4\n")
+        settings = {"resume_path": str(resume), "blocked_domains": ["spam.com"]}
         assert auth_client.put("/settings", json=settings).json() == {"success": True}
         loaded = auth_client.get("/settings").json()
-        assert loaded["resume_path"] == "/tmp/resume.pdf"
+        assert loaded["resume_path"] == str(resume)
         assert loaded["blocked_domains"] == ["spam.com"]
 
     def test_settings_clamps_out_of_range_values(self, auth_client):
@@ -239,25 +241,27 @@ class TestAppSettings:
         assert loaded["max_failures"] == 50  # clamped to upper bound
         assert loaded["human_delay_min"] == 0  # clamped to lower bound
 
-    def test_partial_update_does_not_wipe_other_settings(self, auth_client):
+    def test_partial_update_does_not_wipe_other_settings(self, auth_client, tmp_path):
         """A partial PUT is a patch, not a replace.
 
         save_settings() rewrites the file wholesale, so without merging, the
         theme button (which sends only {"theme"}) destroyed every other key -
         including the account password and the 2Captcha API key.
         """
-        auth_client.put("/settings", json={
-            "resume_path": "/r.pdf",
+        resume = tmp_path / "r.pdf"
+        resume.write_bytes(b"%PDF-1.4\n")
+        assert auth_client.put("/settings", json={
+            "resume_path": str(resume),
             "sensitive_data": {"email": "me@example.com", "password": "pw"},
             "captcha_api_key": "key-123",
             "blocked_domains": ["spam.com"],
-        })
+        }).status_code == 200
         # Now send only the theme, exactly as the theme buttons do.
         auth_client.put("/settings", json={"theme": "dark"})
 
         loaded = auth_client.get("/settings").json()
         assert loaded["theme"] == "dark"
-        assert loaded["resume_path"] == "/r.pdf"
+        assert loaded["resume_path"] == str(resume)
         assert loaded["blocked_domains"] == ["spam.com"]
         # The secrets are kept (the page only ever gets a mask for them).
         stored = main.load_settings()
@@ -1951,7 +1955,7 @@ class TestJobsSummary:
         import core.shared_config as shared_config
         shared_config.write_jobs({f"https://x.example/{i}": {"status": "applied", "company": "Acme", "description": "long " * 50,
                                                            "collected_at": f"2026-01-{i + 1:02d}"} for i in range(3)})
-        body = auth_client.get("/jobs", params={"fields": "status,company", "limit": 1000000}).json()
+        body = auth_client.get("/jobs", params={"fields": "status,company", "limit": 10000}).json()
         assert len(body) == 3
         assert all(set(j) == {"url", "status", "company"} for j in body)
 

@@ -11,7 +11,6 @@ import {
   getQAStats,
   getJobs,
 } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
 
 const navigateMock = vi.fn();
 
@@ -28,11 +27,6 @@ vi.mock("react-router-dom", async (orig) => {
   return { ...actual, useNavigate: () => navigateMock };
 });
 
-vi.mock("../lib/analytics", () => ({ trackEvent: vi.fn() }));
-vi.mock("../lib/perf", () => ({
-  markStart: vi.fn(),
-  measureAndTrack: vi.fn(),
-}));
 
 vi.mock("../lib/api", () => ({
   getDashboardData: vi.fn(),
@@ -50,7 +44,6 @@ const mockGetSetupStatus = vi.mocked(getSetupStatus);
 const mockGetChromiumStatus = vi.mocked(getChromiumStatus);
 const mockGetQAStats = vi.mocked(getQAStats);
 const mockGetJobs = vi.mocked(getJobs);
-const mockTrackEvent = vi.mocked(trackEvent);
 
 const dashboardData = {
   jobs: { total: 10, pending: 3, applied: 6, failed: 1, blocked: 0, in_progress: 0 },
@@ -148,21 +141,6 @@ describe("Dashboard page", () => {
     expect(await screen.findByText("25%")).toBeInTheDocument();
     expect(screen.getByText("15")).toBeInTheDocument();
     expect(screen.getByText("5 of 20 finished attempts")).toBeInTheDocument();
-  });
-
-  it("tracks a dashboard_stats analytics event with aggregated counts", async () => {
-    renderDashboard();
-    await waitFor(() =>
-      expect(mockTrackEvent).toHaveBeenCalledWith(
-        "dashboard_stats",
-        expect.objectContaining({
-          jobs_collected: 10,
-          jobs_applied: 6,
-          memories_created: 42,
-          questions_extracted: 7,
-        }),
-      ),
-    );
   });
 
   it("navigates from quick action buttons", async () => {

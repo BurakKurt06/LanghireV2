@@ -5,10 +5,10 @@ import {
   startChatGPTLogin, getChatGPTStatus, chatGPTLogout, getChatGPTModels,
   revealSecret,
 } from "../../lib/api";
-import { trackEvent } from "../../lib/analytics";
 import type { ChatGPTModel, ChatGPTStatus, LLMProvider, LLMSettings } from "../../lib/types";
 import { useTranslation } from "react-i18next";
 import PasswordInput from "../ui/PasswordInput";
+import { isPlainHttpRemote } from "../../lib/urls";
 
 const PROVIDERS: { id: LLMProvider; nameKey: string; descKey: string }[] = [
   { id: "chatgpt", nameKey: "providers.chatgpt.name", descKey: "providers.chatgpt.description" },
@@ -466,7 +466,7 @@ export default function LLMSettingsForm({ onSaved, compact }: LLMSettingsFormPro
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const [saveFailed, setSaveFailed] = useState(false);
 
-  const saveLatest = useCallback((track: boolean) => {
+  const saveLatest = useCallback(() => {
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
     setSaving(true);
     setSaved(false);
@@ -477,7 +477,6 @@ export default function LLMSettingsForm({ onSaved, compact }: LLMSettingsFormPro
         setSaveFailed(false);
         setSaved(true);
         setTimeout(() => setSaved(false), 2000);
-        if (track) trackEvent("llm_provider_configured", { provider: toSave.provider });
         onSaved?.();
       } catch {
         setSaveFailed(true);
@@ -493,13 +492,13 @@ export default function LLMSettingsForm({ onSaved, compact }: LLMSettingsFormPro
     latest.current = newSettings;
     setSaved(false);
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => { saveTimer.current = null; saveLatest(false); }, 800);
+    saveTimer.current = setTimeout(() => { saveTimer.current = null; saveLatest(); }, 800);
   }, [saveLatest]);
 
   // Immediate save (for dropdown/radio changes); also sends anything still waiting to autosave
   const immediateSave = useCallback(async (newSettings: LLMSettings) => {
     latest.current = newSettings;
-    await saveLatest(true);
+    await saveLatest();
   }, [saveLatest]);
 
   const updateProvider = (provider: LLMProvider) => {
@@ -829,6 +828,9 @@ export default function LLMSettingsForm({ onSaved, compact }: LLMSettingsFormPro
               <label className="block text-sm font-semibold text-foreground mb-1.5" htmlFor={`${uid}-f11`}>{t("labels.serverUrl")}</label>
               <input id={`${uid}-f11`} value={settings.ollama?.base_url || "http://localhost:11434"} onChange={(e) => updateOllama("base_url", e.target.value)} placeholder="http://localhost:11434" className="input-base font-mono" />
               <p className="text-xs text-muted-foreground mt-1">{t("ollama.serverUrlHint")}</p>
+              {isPlainHttpRemote(settings.ollama?.base_url || "") && (
+                <p role="alert" className="text-xs text-amber-700 dark:text-amber-400 mt-1">{t("openaiCompatible.plainHttpWarning")}</p>
+              )}
             </div>
             <div>
               <label className="block text-sm font-semibold text-foreground mb-1.5">
@@ -927,6 +929,9 @@ export default function LLMSettingsForm({ onSaved, compact }: LLMSettingsFormPro
               <label className="block text-sm font-semibold text-foreground mb-1.5" htmlFor={`${uid}-f14`}>{t("labels.baseUrl")}</label>
               <input id={`${uid}-f14`} value={settings.openai_compatible?.base_url || ""} onChange={(e) => updateOpenAICompatible("base_url", e.target.value)} placeholder="https://api.together.xyz/v1" className="input-base font-mono" />
               <p className="text-xs text-muted-foreground mt-1">{t("openaiCompatible.baseUrlHint")}</p>
+              {isPlainHttpRemote(settings.openai_compatible?.base_url || "") && (
+                <p role="alert" className="text-xs text-amber-700 dark:text-amber-400 mt-1">{t("openaiCompatible.plainHttpWarning")}</p>
+              )}
             </div>
             <div>
               <label className="block text-sm font-semibold text-foreground mb-1.5" htmlFor={`${uid}-f15`}>{t("labels.apiKey")} <span className="text-muted-foreground font-normal">({t("openaiCompatible.optional")})</span></label>

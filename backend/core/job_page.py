@@ -225,9 +225,14 @@ def _page_title(page: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(page[m.end():end])).strip() if end >= 0 else ""
 
 
+COMPANY_MAX_CHARS = 200
+
+
 def clean_company(name: str) -> str:
     """'1000 Wayne Tech & Sons LLC' -> 'Wayne Tech & Sons'; 'Stark Global, LLC' -> 'Stark Global'."""
-    name = html.unescape(name or "").strip()
+    # Spaces squeezed and length capped first: the name comes from the page itself, and _LEGAL
+    # below took seconds to minutes on a name padded with thousands of spaces.
+    name = re.sub(r"\s+", " ", html.unescape(name or "")).strip()[:COMPANY_MAX_CHARS]
     name = re.sub(r"^\d+\s*(?:-\s*)?", "", name)
     name = re.sub(r",?\s+[A-Z][\w ]+ Branch$", "", name)  # "..., New York Branch"
     for _ in range(3):

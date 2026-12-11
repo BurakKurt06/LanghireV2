@@ -93,6 +93,17 @@ async def capture(browser_session, seconds: float = CAPTURE_SECONDS) -> bytes | 
     return picture or None
 
 
+# A page picture larger than this (width x height) isn't converted: a browser window is far smaller.
+MAX_PIXELS = 40_000_000
+
+
+def _png_pixels(raw: bytes) -> int:
+    """Width x height from a PNG's IHDR header (a huge number when it can't be read)."""
+    if len(raw) < 24 or raw[12:16] != b"IHDR":
+        return 1 << 62
+    return int.from_bytes(raw[16:20], "big") * int.from_bytes(raw[20:24], "big")
+
+
 def as_jpeg(picture) -> bytes | None:
     """`picture` (JPEG or PNG bytes, or either as base64 text, as browser-use keeps a step's page) as JPEG."""
     if not picture:
@@ -107,6 +118,8 @@ def as_jpeg(picture) -> bytes | None:
         return None
     try:
         import fitz  # pymupdf, already used for resumes
+        if _png_pixels(raw) > MAX_PIXELS:   # checked from the header, before any pixel memory
+            return None
         pixmap = fitz.Pixmap(raw)
         if pixmap.alpha:
             pixmap = fitz.Pixmap(pixmap, 0)     # JPEG has no transparency

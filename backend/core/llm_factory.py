@@ -178,12 +178,35 @@ def _is_capacity_error(e: Exception) -> bool:
     return getattr(e, "status_code", None) in (429, 500, 502, 503, 504, 529)
 
 
-async def ainvoke_with_fallback(llm, settings: dict, messages, **kwargs):
+# A one-shot AI call (resume parsing, cover letter, tailoring, Q&A merging) gives up after this
+# long, backups included, like the app's other "no step may hang for 5 minutes" rule. It is never
+# retried by itself, so no extra AI request is made.
+ONE_SHOT_TIMEOUT_SECONDS = 300
+
+
+async def ainvoke_with_fallback(llm, settings: dict, messages, *, timeout: float | None = ONE_SHOT_TIMEOUT_SECONDS,
+                                **kwargs):
     """llm.ainvoke(), retried on each backup model while the error is capacity-related.
 
     For one-shot calls (resume parsing, cover letters, tailoring). Agents get
-    the same protection through browser-use's fallback_llm instead.
+    the same protection through browser-use's fallback_llm instead. The whole
+    attempt ends with a TimeoutError after `timeout` seconds.
     """
+    import asyncio
+    import logging
+    import time
+    started = time.monotonic()
+    try:
+        if timeout is None:
+            return await _ainvoke_chain(llm, settings, messages, **kwargs)
+        return await asyncio.wait_for(_ainvoke_chain(llm, settings, messages, **kwargs), timeout)
+    except TimeoutError as e:
+        raise TimeoutError(f"The AI model didn't answer within {round(timeout or 0)} seconds") from e
+    finally:
+        logging.getLogger("llm").info(f"One-shot AI call took {time.monotonic() - started:.1f} s")
+
+
+async def _ainvoke_chain(llm, settings: dict, messages, **kwargs):
     try:
         return await llm.ainvoke(messages, **kwargs)
     except Exception as e:

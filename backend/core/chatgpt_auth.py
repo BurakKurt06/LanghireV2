@@ -190,7 +190,8 @@ class _Login:
         ) from last
 
     def handle_callback(self, query: dict) -> tuple[bool, str]:
-        if (query.get("state") or [""])[0] != self.state:
+        state = (query.get("state") or [""])[0] or ""
+        if not secrets.compare_digest(state.encode("utf-8"), self.state.encode("utf-8")):   # constant time
             return False, "This sign-in link is out of date. Start the sign-in again from LangHire."
         if query.get("error"):
             self.error = (query.get("error_description") or query["error"])[0]

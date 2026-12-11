@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { Briefcase, Building2, Globe } from "lucide-react";
 import { getJobs } from "../lib/api";
+import { JOBS_PAGE_MAX } from "../lib/jobLimits";
 import { dailyTrend } from "../lib/trend";
 import type { Job } from "../lib/types";
 import { useTranslation } from "react-i18next";
@@ -67,7 +68,7 @@ export default function Insights() {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = (attempt: number) => {
-      getJobs({ limit: 1_000_000, fields: ANALYTICS_FIELDS })
+      getJobs({ limit: JOBS_PAGE_MAX, fields: ANALYTICS_FIELDS })
         .then((j) => {
           if (!active) return;
           setJobs(Array.isArray(j) ? j : []);

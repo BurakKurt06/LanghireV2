@@ -1,5 +1,8 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { useDialog } from "../../hooks/useDialog";
+import { useShowMore } from "../../hooks/useShowMore";
+import { JOBS_PAGE_MAX } from "../../lib/jobLimits";
+import { ListSkeleton, ShowMoreButton } from "../../components/ui";
 import {
   Briefcase,
   Search,
@@ -30,6 +33,7 @@ import {
 } from "lucide-react";
 import {
   getJobs,
+  getJobDetail,
   startApplying,
   getApplyStatus,
   generateCoverLetter,
@@ -41,7 +45,6 @@ import {
   refineTailoredResume,
   getTailoredResumeContent,
 } from "../../lib/api";
-import { markStart, measureAndTrack } from "../../lib/perf";
 import type { Job, JobStatus, JobStats, TailorOptions } from "../../lib/types";
 import AutomationDialog from "../../components/AutomationDialog";
 import ApplyModeToggle from "../../components/ApplyModeToggle";
@@ -117,6 +120,10 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [sortBy, setSortBy] = useState<SortKey>(loadSort);
+  // Sorted once per change of the list or the order (not on every keystroke in the search box),
+  // and drawn 50 at a time.
+  const sortedJobs = useMemo(() => sortJobs(jobs, sortBy), [jobs, sortBy]);
+  const { visible: shownJobs, hidden: hiddenJobs, showMore: showMoreJobs } = useShowMore(sortedJobs);
   const changeSort = (key: SortKey) => {
     setSortBy(key);
     try {
@@ -198,29 +205,34 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
     skipped: t("status.skipped"),
   };
 
+  // Each load is numbered: an answer that arrives after a newer request was sent (a search typed
+  // meanwhile, a poll started with the old search) is dropped instead of replacing the newer one.
+  const latestLoad = useRef(0);
+  const lastListKey = useRef("");
   const fetchJobs = (isBackgroundRefresh = false) => {
     if (!isBackgroundRefresh) {
       setLoading(true);
-      markStart("jobs_page_load");
     }
-    const params: Record<string, string | number> = {};
-    // For the pending tab, exclude "applied" unless explicitly filtered
-    if (statusFilter) {
-      params.status = statusFilter;
-    }
-    if (searchQuery) params.search = searchQuery;
-    getJobs(params as { status?: string; search?: string })
+    const load = ++latestLoad.current;
+    getJobs({
+      // Applied jobs show in History, unless asked for here; the server leaves them out before its
+      // page limit, so they can't push other jobs off the list.
+      ...(statusFilter ? { status: statusFilter } : { excludeStatus: "applied" }),
+      ...(searchQuery ? { search: searchQuery } : {}),
+      limit: JOBS_PAGE_MAX,
+      summary: true,   // no posting texts: a cover letter loads its job's text when asked
+    })
       .then((jobsData) => {
-        // Filter out applied jobs from this tab (they show in History)
-        const filtered = statusFilter
-          ? jobsData || []
-          : (jobsData || []).filter((j: Job) => j.status !== "applied");
-        setJobs(filtered);
+        if (load !== latestLoad.current) return;
+        const list = jobsData || [];
+        const key = JSON.stringify(list);
+        if (key === lastListKey.current) return;   // nothing changed: no redraw
+        lastListKey.current = key;
+        setJobs(list);
       })
       .catch(() => {})
       .finally(() => {
-        setLoading(false);
-        if (!isBackgroundRefresh) measureAndTrack("jobs_page_load");
+        if (load === latestLoad.current) setLoading(false);
       });
   };
 
@@ -441,7 +453,20 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
     setLetterSaved(false);
     setManualDescription("");
 
-    const description = job.description;
+    // The list holds summaries: the posting text is loaded for this one job now.
+    let description = job.description;
+    if (!description && job.has_description) {
+      setGenerating(true);
+      try {
+        const full = await getJobDetail(job.url);
+        description = full.description;
+        setCoverLetterJob({ ...job, description });
+      } catch {
+        description = undefined;   // the dialog asks for the text by hand, as for a job without one
+      } finally {
+        setGenerating(false);
+      }
+    }
     if (!description) return;
 
     setGenerating(true);
@@ -763,9 +788,7 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
 
       {/* Jobs List */}
       {loading ? (
-        <div className="flex items-center justify-center h-48">
-          <Loader2 className="w-8 h-8 animate-spin text-primary" />
-        </div>
+        <ListSkeleton />
       ) : jobs.length === 0 ? (
         <div className="card">
           <div className="text-center py-12">
@@ -784,7 +807,7 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
         </div>
       ) : (
         <div className="bg-card rounded-2xl border border-border shadow-sm divide-y divide-border">
-          {sortJobs(jobs, sortBy).map((job) => {
+          {shownJobs.map((job) => {
             const icon = STATUS_ICONS[job.status] || STATUS_ICONS.pending;
             const styles = STATUS_STYLES[job.status] || STATUS_STYLES.pending;
             const StatusIcon = icon;
@@ -1100,6 +1123,7 @@ export default function PendingTab({ onJobsChanged, stats }: PendingTabProps) {
           })}
         </div>
       )}
+      {!loading && <ShowMoreButton hidden={hiddenJobs} onClick={showMoreJobs} />}
 
       {jobs.length > 0 && (
         <p className="text-[13px] text-muted-foreground mt-4 text-center">

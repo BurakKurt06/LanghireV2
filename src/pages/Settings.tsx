@@ -5,12 +5,13 @@ import { Check, Loader2, FolderOpen, X, Upload, Trash2, Sun, Moon, Monitor } fro
 import {
   getSettings, saveSettings, getPlugins, togglePlugin, removePlugin, importPlugin, getBrowsers,
   getEmployerPasswordSites, revealEmployerPassword, forgetSiteAccount, getProfile, patchProfile, getInbox, setInboxSchedule, revealSecret,
+  apiErrorMessage,
 } from "../lib/api";
-import { setTelemetryEnabled as setAnalyticsTelemetry } from "../lib/analytics";
+import { rememberCrashReportConsent } from "../lib/crashReports";
 import { getStoredTheme, setTheme, type ThemeMode } from "../lib/theme";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
-import { PageHeader, LoadingSpinner, PasswordInput } from "../components/ui";
+import { PageHeader, PageSkeleton, PasswordInput } from "../components/ui";
 import TagInput from "../components/ui/TagInput";
 import LoginCards from "../components/LoginCards";
 import LLMSettingsForm from "../components/forms/LLMSettingsForm";
@@ -36,6 +37,9 @@ type ProfileSettings = Pick<CandidateProfile, (typeof PROFILE_SETTINGS_FIELDS)[n
 /** The profile fields Settings edits and saves (the backend keeps the rest as it is). */
 const ownProfileFields = (profile: CandidateProfile): Partial<CandidateProfile> =>
   Object.fromEntries(PROFILE_SETTINGS_FIELDS.map((key) => [key, profile[key]]));
+
+/** Jobs at the same time: 1 to this (backend core.config.MAX_PARALLEL_JOBS). */
+const MAX_PARALLEL_JOBS = 16;
 
 export default function SettingsPage() {
   const { t } = useTranslation("settings");
@@ -96,7 +100,7 @@ export default function SettingsPage() {
         setOtherDocuments(data.other_documents || []);
         setFitCheckEnabled(data.fit_check_enabled !== false);
         setCoverLetterBoxes(data.cover_letter_boxes === true);
-        setParallelJobs(Math.max(1, Math.min(4, data.parallel_jobs || 1)));
+        setParallelJobs(Math.max(1, Math.min(MAX_PARALLEL_JOBS, data.parallel_jobs || 1)));
         setBlockedDomains(data.blocked_domains || []);
         setMaxFailures(data.max_failures || 8);
         setTelemetryEnabled(data.telemetry_enabled === true);  // opt-in
@@ -281,7 +285,8 @@ export default function SettingsPage() {
         setSavedProfileKey(JSON.stringify(own));   // what was sent, not what the page shows now
       }
     } catch (e) {
-      setSaveError("Failed to save settings. Please try again.");
+      // The backend says what it refused (a resume that isn't a PDF, a document of another type).
+      setSaveError(apiErrorMessage(e, "Failed to save settings. Please try again."));
       console.error("Failed to save settings:", e);
     } finally {
       setSavesOnTheirWay((n) => n - 1);
@@ -330,7 +335,7 @@ export default function SettingsPage() {
   const saveStatus = saveError ? "Not saved"
     : savesOnTheirWay > 0 || changesWaiting ? "Saving…" : "All changes saved";
 
-  if (loading) return <LoadingSpinner />;
+  if (loading) return <PageSkeleton cards={0} rows={4} />;
 
   const loadError = (
     <div role="alert" className="error-banner flex items-center justify-between gap-3">
@@ -543,6 +548,8 @@ export default function SettingsPage() {
                   <p className="text-[13px] text-muted-foreground mt-1 mb-2">
                     Files the agent may upload when a form asks for them, like a transcript or a writing sample.
                     When a form requires a file you haven't added, the job is marked "Needs you".
+                    PDF, Word, text, JPG or PNG, up to 10 MB each. The app keeps its own copy of each file (and
+                    of your resume), so moving or deleting the original doesn't stop applications.
                   </p>
                   {otherDocuments.map((doc, i) => (
                     <div key={i} className="flex gap-2 mb-2">
@@ -561,7 +568,7 @@ export default function SettingsPage() {
                         className="input-base flex-1"
                       />
                       <button onClick={async () => {
-                          const file = await open({ filters: [{ name: "Documents", extensions: ["pdf", "doc", "docx", "txt"] }] });
+                          const file = await open({ filters: [{ name: "Documents", extensions: ["pdf", "doc", "docx", "txt", "jpg", "jpeg", "png"] }] });
                           if (file) setOtherDocuments(otherDocuments.map((d, j) => (j === i ? { ...d, path: file as string } : d)));
                         }}
                         className="btn-secondary">
@@ -586,12 +593,13 @@ export default function SettingsPage() {
                   <label htmlFor="parallel-jobs" className="block text-sm font-semibold text-foreground mb-1.5">Jobs at the same time</label>
                   <select id="parallel-jobs" value={parallelJobs} onChange={(e) => setParallelJobs(Number(e.target.value))}
                     className="input-base !w-32">
-                    {[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n}</option>)}
+                    {Array.from({ length: MAX_PARALLEL_JOBS }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
                   </select>
                   <p className="text-[13px] text-muted-foreground mt-1.5">
-                    How many applications run at once, each in its own browser window with your sign-ins. 2-3 is a good
-                    range: each window uses about 1 GB of memory, and your AI plan's usage goes up as fast. Two jobs on the
-                    same site never run at once. Applies from the next run.
+                    How many applications run at once, each in its own browser window with your sign-ins. Each window uses
+                    about 1 GB of memory, so a computer with 16 GB handles about 4-6; more than it can hold slows every job
+                    down. Your AI plan's usage goes up as fast. Two jobs on the same site never run at once. Applies from
+                    the next run.
                   </p>
                 </div>
                 <div>
@@ -875,13 +883,13 @@ export default function SettingsPage() {
               </Group>
               <Group>
                 <SettingSwitch
-                  label="Usage Analytics"
+                  label="Crash reports"
                   checked={telemetryEnabled}
                   onChange={(on) => {
                     setTelemetryEnabled(on);
-                    setAnalyticsTelemetry(on);
+                    rememberCrashReportConsent(on);
                   }}
-                  description="Off unless you turn it on. Sends which features you use and error reports (an error message can include a page or file name). Never your profile, resume, answers or job list. Only in builds set up with analytics keys."
+                  description="Off unless you turn it on. Sends a report to Sentry when the app crashes (an error message can include a page or file name). Never your profile, resume, answers or job list, and no usage statistics. Only in builds set up with a crash-report key."
                   className=""
                 />
               </Group>

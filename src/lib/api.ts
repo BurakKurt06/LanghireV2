@@ -280,14 +280,28 @@ export async function saveSettings(settings: Partial<AppSettings>) {
 }
 
 // ── Jobs ──────────────────────────────────────────────────────────────────
-export async function getJobs(params?: { status?: string; search?: string; limit?: number; fields?: string[] }) {
+export async function getJobs(params?: {
+  status?: string; search?: string; limit?: number; offset?: number; fields?: string[];
+  /** Leave out jobs with this status (Pending leaves out "applied"). */
+  excludeStatus?: string;
+  /** Without the posting text (has_description says whether there is one): lists don't show it. */
+  summary?: boolean;
+}) {
   const qs = new URLSearchParams();
   if (params?.status) qs.set("status", params.status);
   if (params?.search) qs.set("search", params.search);
   if (params?.limit) qs.set("limit", String(params.limit));
+  if (params?.offset) qs.set("offset", String(params.offset));
+  if (params?.excludeStatus) qs.set("exclude_status", params.excludeStatus);
+  if (params?.summary) qs.set("summary", "true");
   if (params?.fields?.length) qs.set("fields", params.fields.join(","));
   const query = qs.toString();
   return request<Job[]>(`/jobs${query ? `?${query}` : ""}`);
+}
+
+/** One job in full, with its posting text (lists load summaries without it). */
+export async function getJobDetail(url: string) {
+  return request<Job>(`/jobs/detail?url=${encodeURIComponent(url)}`);
 }
 
 export async function getJobStats() {

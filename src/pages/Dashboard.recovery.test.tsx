@@ -12,8 +12,6 @@ vi.mock('../lib/api', () => ({
   // The Analytics page became <Insights/> on the Dashboard (decision 3); it loads the jobs.
   getJobs: vi.fn(async () => []),
 }));
-vi.mock('../lib/analytics', () => ({trackEvent: vi.fn()}));
-vi.mock('../lib/perf', () => ({markStart: vi.fn(), measureAndTrack: vi.fn()}));
 
 it('Dashboard recovers (review R13) when the backend starts after its initial health retries', async () => {
   vi.useFakeTimers();

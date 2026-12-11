@@ -109,6 +109,15 @@ correctly and submits the application."). These are the current ones:
   job's link led to (never Gmail, job boards, private or local addresses); Trial never presses the
   final Submit; a possibly-sent application is never submitted twice automatically; tests never
   touch real accounts, never read Gmail and never send real applications.
+- **Documents** (user, 2026-11-30): the resume (PDF) and Other documents (PDF, Word, text, JPG, PNG;
+  at most 10 MB; the bytes must match the extension, checked when a path is saved) are copied into
+  `<data dir>/documents` (core/documents.py). Runs, parsing, tailoring and cover letters use the copy,
+  refreshed when the original changes and kept when the original is moved or deleted; uploads keep
+  the original file name; a document removed from Settings loses its copy. Not encrypted (user's
+  choice: rely on BitLocker).
+- **No Google in the app** (user, 2026-11-30): the font ships inside the app (no Google Fonts), and
+  there are no usage analytics; crash reports (Sentry) only after opt-in. The `website/` folder isn't
+  the user's site and stays untouched.
 - **Application browser**: connects directly (no request gate, no proxy, no
   "--host-resolver-rules" warning flag); a PAC rule script keeps Gmail and private addresses out.
   The request gate serves collection only. No page or step may hang: 5 minutes blank or without

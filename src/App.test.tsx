@@ -4,7 +4,6 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import App from "./App";
 import { getSetupStatus, getSettings } from "./lib/api";
-import { initAnalytics, trackPageView } from "./lib/analytics";
 
 // ── i18n / direction hook ────────────────────────────────────────────────────
 vi.mock("react-i18next", () => ({
@@ -12,23 +11,6 @@ vi.mock("react-i18next", () => ({
     t: (k: string) => k,
     i18n: { changeLanguage: vi.fn(), dir: () => "ltr", language: "en" },
   }),
-}));
-
-// ── perf / analytics ─────────────────────────────────────────────────────────
-vi.mock("./lib/perf", () => ({
-  markStart: vi.fn(),
-  markEnd: vi.fn(),
-  trackTiming: vi.fn(),
-  measureAndTrack: vi.fn(),
-  getTimeSinceAppStart: vi.fn(() => 0),
-  trackStartupComplete: vi.fn(),
-}));
-vi.mock("./lib/analytics", () => ({
-  initAnalytics: vi.fn(),
-  trackPageView: vi.fn(),
-  trackEvent: vi.fn(),
-  setTelemetryEnabled: vi.fn(),
-  trackException: vi.fn(),
 }));
 
 // ── api ──────────────────────────────────────────────────────────────────────
@@ -67,8 +49,6 @@ vi.mock("./pages/QA", () => ({ default: () => <div>QA Page</div> }));
 
 const mockGetSetupStatus = vi.mocked(getSetupStatus);
 const mockGetSettings = vi.mocked(getSettings);
-const mockInitAnalytics = vi.mocked(initAnalytics);
-const mockTrackPageView = vi.mocked(trackPageView);
 
 const completedStatus = {
   profile: true,
@@ -116,28 +96,32 @@ describe("App", () => {
     expect(await screen.findByText("Jobs Page")).toBeInTheDocument();
   });
 
-  it("initializes analytics from settings on mount", async () => {
+  it("remembers the crash-report choice from settings on mount", async () => {
+    localStorage.removeItem("langhire_telemetry");
     renderApp(["/"]);
-    await waitFor(() => expect(mockGetSettings).toHaveBeenCalled());
-    await waitFor(() => expect(mockInitAnalytics).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(localStorage.getItem("langhire_telemetry")).toBe("true"));
   });
 
-  it("analytics stays off when the setting is missing (opt-in)", async () => {
+  it("crash reports stay off when the setting is missing (opt-in)", async () => {
+    localStorage.setItem("langhire_telemetry", "true");
     mockGetSettings.mockResolvedValue({ resume_path: "" } as never);
     renderApp(["/"]);
-    await waitFor(() => expect(mockInitAnalytics).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(localStorage.getItem("langhire_telemetry")).toBe("false"));
   });
 
-  it("analytics stays off when settings can't be read (no consent known)", async () => {
+  it("crash reports stay off when settings can't be read (no consent known)", async () => {
+    localStorage.setItem("langhire_telemetry", "true");
     mockGetSettings.mockRejectedValue(new Error("offline"));
     renderApp(["/"]);
-    await waitFor(() => expect(mockInitAnalytics).toHaveBeenCalledWith(false));
-    expect(mockInitAnalytics).not.toHaveBeenCalledWith(true);
+    await waitFor(() => expect(localStorage.getItem("langhire_telemetry")).toBe("false"));
   });
 
-  it("tracks a page view for the current path", async () => {
+  it("sends nothing to Google: no request leaves for google-analytics while the app runs", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
     renderApp(["/profile"]);
-    await waitFor(() => expect(mockTrackPageView).toHaveBeenCalledWith("/profile"));
+    await screen.findByText("Profile Page");
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).includes("google"))).toBe(false);
+    fetchSpy.mockRestore();
   });
 
   it("does NOT show the setup wizard when onboarding is completed", async () => {

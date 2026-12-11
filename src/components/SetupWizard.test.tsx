@@ -8,7 +8,6 @@ import {
   completeOnboarding,
   parseResumeToProfile,
 } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 const mockNavigate = vi.fn();
@@ -30,9 +29,6 @@ vi.mock("../lib/api", () => ({
   parseResumeToProfile: vi.fn(),
 }));
 
-vi.mock("../lib/analytics", () => ({
-  trackEvent: vi.fn(),
-}));
 
 // Stub the inline child forms — out of scope; keeps the wizard test focused.
 vi.mock("./forms/LLMSettingsForm", () => ({
@@ -45,7 +41,6 @@ vi.mock("./forms/ResumePickerForm", () => ({
 const mockGetSetupStatus = vi.mocked(getSetupStatus);
 const mockCompleteOnboarding = vi.mocked(completeOnboarding);
 const mockParseResume = vi.mocked(parseResumeToProfile);
-const mockTrackEvent = vi.mocked(trackEvent);
 
 const baseStatus = {
   profile: false,
@@ -177,7 +172,6 @@ describe("SetupWizard", () => {
     // The footer finish button.
     await user.click(screen.getByRole("button", { name: /nav\.finishSetup/ }));
     await waitFor(() => expect(mockCompleteOnboarding).toHaveBeenCalled());
-    expect(mockTrackEvent).toHaveBeenCalledWith("onboarding_completed");
     expect(onClose).toHaveBeenCalled();
   });
 

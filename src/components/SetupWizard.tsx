@@ -22,7 +22,6 @@ import {
   parseResumeToProfile,
   type SetupStatus,
 } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import LLMSettingsForm from "./forms/LLMSettingsForm";
@@ -92,7 +91,6 @@ export default function SetupWizard({ onClose, onNavigateAway, initialStep = 0 }
 
   const handleFinish = async () => {
     try { await completeOnboarding(); } catch { /* non-fatal */ }
-    trackEvent("onboarding_completed");
     window.dispatchEvent(new CustomEvent("langhire:setup-updated"));
     onClose();
   };

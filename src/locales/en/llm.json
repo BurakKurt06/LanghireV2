@@ -103,6 +103,7 @@
   },
   "openaiCompatible": {
     "baseUrlHint": "The full URL to the OpenAI-compatible API endpoint (e.g. https://api.together.xyz/v1 or http://localhost:1234/v1)",
+    "plainHttpWarning": "This address uses http:// on another computer: your API key and everything the app sends (resume, answers) travel unencrypted. Use https://, or a server on this PC.",
     "apiKeyHint": "Leave empty if your server doesn't require authentication.",
     "modelHint": "The model name as expected by your server.",
     "optional": "optional"

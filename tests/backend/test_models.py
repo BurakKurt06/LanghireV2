@@ -103,9 +103,9 @@ def test_apply_request_limit_boundaries():
     assert models.ApplyRequest(limit=500).limit == 500
 
 
-@pytest.mark.parametrize("bad", [0, 5, -1])
+@pytest.mark.parametrize("bad", [0, 17, -1])
 def test_apply_request_workers_out_of_range(bad):
-    """workers must fall within [1, 4]."""
+    """workers must fall within [1, 16]."""
     with pytest.raises(ValidationError):
         models.ApplyRequest(workers=bad)
 

@@ -19,6 +19,7 @@ except ImportError:
 
 
 REQUIRED_FIELDS = {"name", "display_name", "version", "author", "countries", "website", "collection_prompt", "apply_prompt"}
+MAX_PLUGIN_BYTES = 1024 * 1024
 
 
 @dataclass
@@ -126,6 +127,40 @@ def _safe_pattern(pattern, *, trusted=False) -> str:
     except (re.error, ValueError, OverflowError, RecursionError):
         return ""
     return pattern
+
+
+# The only placeholders each plugin text may hold, as plain {name}: these strings are filled in
+# with str.format, where a format spec ({title:>999999999}) or field access ({title.__class__})
+# would let an imported plugin allocate memory without limit or walk the app's objects.
+TEMPLATE_FIELDS = {
+    "search_url": {"title", "titles", "location", "locations", "max_jobs"},
+    "collection_prompt": {"search_url", "title", "titles", "location", "locations", "max_jobs", "languages"},
+    "apply_prompt": {"job_url", "job_title", "company", "profile", "resume_path", "qa_bank", "cover_letter",
+                     "memories"},
+}
+
+
+def template_problem(data: dict) -> str:
+    """Why a plugin's search_url / prompts can't be used as templates ("" when they can)."""
+    import string
+    for key, allowed in TEMPLATE_FIELDS.items():
+        text = data.get(key, "")
+        if text is None or text == "":
+            continue
+        if not isinstance(text, str):
+            return f"{key} must be text"
+        try:
+            parts = list(string.Formatter().parse(text))
+        except ValueError as e:
+            return f"{key} has an unmatched brace ({e}); write {{{{ and }}}} for literal braces"
+        for _literal, name, spec, conversion in parts:
+            if name is None:
+                continue
+            if name not in allowed or spec or conversion:
+                shown = "{" + name + (f"!{conversion}" if conversion else "") + (f":{spec}" if spec else "") + "}"
+                return (f"{key} uses {shown}; only these placeholders are allowed: "
+                        + ", ".join("{" + n + "}" for n in sorted(allowed)))
+    return ""
 
 
 def _parse_search_params(data) -> dict:
@@ -392,6 +427,11 @@ def _parse_plugin_yaml(data: dict, file_path: str, is_builtin: bool) -> Optional
     missing = REQUIRED_FIELDS - set(data.keys())
     if missing:
         raise ValueError(f"Plugin missing required fields: {missing}")
+    problem = template_problem(data)
+    if problem:
+        raise ValueError(f"Plugin {data.get('name')!r}: {problem}")
+    if not isinstance(data["name"], str) or not data["name"].strip():
+        raise ValueError("Plugin name must be text")
 
     auth_cookies = []
     for c in data.get("auth_cookies", []):
@@ -481,7 +521,8 @@ class PluginRegistry:
         # Load community plugins
         community_dir = self._get_community_dir()
         if community_dir.exists():
-            for f in sorted(community_dir.glob("*.yaml")):
+            # .yml too: imports were accepted with either extension, and older versions kept the name.
+            for f in sorted([*community_dir.glob("*.yaml"), *community_dir.glob("*.yml")]):
                 plugin = self._load_yaml_file(f, is_builtin=False)
                 if plugin and plugin.name not in self._plugins:
                     self._plugins[plugin.name] = plugin
@@ -534,19 +575,39 @@ class PluginRegistry:
 
     def import_plugin(self, source_path: str) -> PluginConfig:
         source = Path(source_path)
-        if not source.exists():
+        if not source.is_file():
             raise FileNotFoundError(f"Plugin file not found: {source_path}")
-        if source.suffix not in (".yaml", ".yml"):
+        if source.suffix.lower() not in (".yaml", ".yml"):
             raise ValueError("Plugin must be a .yaml or .yml file")
-
-        plugin = self._load_yaml_file(source, is_builtin=False)
+        if source.stat().st_size > MAX_PLUGIN_BYTES:
+            raise ValueError("Plugin file is too large")
+        try:
+            data = yaml.safe_load(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+            raise ValueError(f"Invalid plugin file: failed to parse ({e})") from e
+        if not isinstance(data, dict):
+            raise ValueError("Invalid plugin file: failed to parse")
+        try:
+            plugin = _parse_plugin_yaml(data, str(source), is_builtin=False)
+        except (ValueError, KeyError, TypeError) as e:
+            raise ValueError(f"Invalid plugin file: failed to parse ({e})") from e
         if not plugin:
             raise ValueError("Invalid plugin file: failed to parse")
-        if plugin.name in self._plugins and self._plugins[plugin.name].is_builtin:
+        existing = self._plugins.get(plugin.name)
+        if existing and existing.is_builtin:
             raise ValueError(f"Cannot override built-in plugin: {plugin.name}")
 
-        dest = self._get_community_dir() / source.name
-        shutil.copy2(source, dest)
+        # Stored under a name the app makes from the plugin's own name, never the file's: two
+        # different plugins both called plugin.yaml no longer replace each other's file.
+        dest = self._get_community_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", plugin.name)[:60] + ".yaml")
+        other = next((p for p in self._plugins.values()
+                      if p.name != plugin.name and Path(p.file_path) == dest), None)
+        if other:
+            raise ValueError(f"Another imported plugin ({other.display_name}) already uses that file name; "
+                             "rename this plugin")
+        shutil.copyfile(source, dest)
+        if existing and Path(existing.file_path) != dest and Path(existing.file_path).parent == dest.parent:
+            Path(existing.file_path).unlink(missing_ok=True)   # an older copy of the same plugin
         plugin.file_path = str(dest)
         self._plugins[plugin.name] = plugin
         self._save_state()

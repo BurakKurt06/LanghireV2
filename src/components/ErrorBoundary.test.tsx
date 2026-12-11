@@ -2,11 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-// Mock the analytics + Sentry side-effects so componentDidCatch is inert.
-const trackException = vi.fn();
-vi.mock("../lib/analytics", () => ({
-  trackException: (...args: unknown[]) => trackException(...args),
-}));
+// Mock the Sentry side effect so componentDidCatch is inert.
 const captureException = vi.fn();
 vi.mock("@sentry/browser", () => ({
   captureException: (...args: unknown[]) => captureException(...args),
@@ -54,16 +50,11 @@ describe("ErrorBoundary", () => {
     expect(screen.getByRole("button", { name: /Try Again/i })).toBeInTheDocument();
   });
 
-  it("reports the error via analytics and Sentry", () => {
+  it("reports the error to Sentry (crash reports, sent only after opt-in)", () => {
     render(
       <ErrorBoundary>
         <Boom boom message="reported" />
       </ErrorBoundary>,
-    );
-    expect(trackException).toHaveBeenCalledTimes(1);
-    expect(trackException).toHaveBeenCalledWith(
-      expect.stringContaining("reported"),
-      true,
     );
     expect(captureException).toHaveBeenCalledTimes(1);
   });

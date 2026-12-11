@@ -12,13 +12,11 @@ import {
   FileText,
   ArrowRight,
 } from "lucide-react";
-import { getDashboardData, checkHealth, getSetupStatus, getChromiumStatus, getQAStats, type SetupStatus } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
-import { markStart, measureAndTrack } from "../lib/perf";
+import { getDashboardData, checkHealth, getSetupStatus, getChromiumStatus, type SetupStatus } from "../lib/api";
 import { Download, Loader2 as Spinner } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { PageHeader, LoadingSpinner, ProgressBar } from "../components/ui";
+import { PageHeader, PageSkeleton, ProgressBar } from "../components/ui";
 import Insights from "../components/Insights";
 
 export default function Dashboard() {
@@ -40,7 +38,6 @@ export default function Dashboard() {
     let dataRequested = false;
 
     async function init() {
-      markStart("dashboard_load");
       for (let i = 0; i < 10; i++) {
         try {
           await checkHealth();
@@ -62,10 +59,9 @@ export default function Dashboard() {
     async function loadData() {
       dataRequested = true;
       try {
-        const [data, setup, qaStats] = await Promise.all([
+        const [data, setup] = await Promise.all([
           getDashboardData(),
           getSetupStatus().catch(() => null),
-          getQAStats().catch(() => ({ total: 0, answered: 0, unanswered: 0 })),
         ]);
 
         const jobs = data.jobs || { total: 0, applied: 0, failed: 0, pending: 0, blocked: 0, in_progress: 0 };
@@ -96,20 +92,10 @@ export default function Dashboard() {
             totalMemories: mem.total_memories || 0,
           });
           if (setup) setSetupStatus(setup);
-          trackEvent("dashboard_stats", {
-            jobs_collected: total,
-            jobs_applied: applied,
-            jobs_failed: notApplied,
-            jobs_pending: jobs.pending || 0,
-            jobs_in_progress: jobs.in_progress || 0,
-            memories_created: mem.total_memories || 0,
-            questions_extracted: qaStats.total || 0,
-          });
         }
       } catch { /* API failures handled gracefully */ }
       if (!cancelled) {
         setLoading(false);
-        measureAndTrack("dashboard_load");
       }
     }
 
@@ -214,7 +200,7 @@ export default function Dashboard() {
         {chromiumState && chromiumState.state === "failed" && (
           <div className="error-banner mb-6">{chromiumState.message}</div>
         )}
-        <LoadingSpinner />
+        <PageSkeleton />
       </div>
     );
   }

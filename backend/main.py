@@ -54,6 +54,8 @@ from core.config import load_llm_settings, save_llm_settings
 PROJECT_ROOT = Path(__file__).parent.parent
 DEFAULT_PORT = 8743
 MAX_LOG_LINES = 500
+# Largest page of jobs one request returns (/jobs). Lists ask for this much and show it bit by bit.
+JOBS_PAGE_MAX = 10_000
 CREDENTIAL_REFRESH_MINUTES = 14
 
 
@@ -142,7 +144,7 @@ def _stop_operations_and_browsers():
     time.sleep(2)
     _kill_browser_processes()
 
-app = FastAPI(title="LangHireV2 Backend", version="1.3.7", lifespan=lifespan)
+app = FastAPI(title="LangHireV2 Backend", version="1.3.8", lifespan=lifespan)
 
 
 # ── Auth token (generated per-session, written to data dir for frontend) ──
@@ -224,6 +226,9 @@ class _RateLimiter:
 _rate_limiter = _RateLimiter(max_calls=60, window_seconds=60)
 _rate_limited_prefixes = ("/jobs/collect", "/apply/start", "/apply/stop", "/llm/test", "/auth/login", "/chatgpt/login")
 
+# Requests that take at least this long are logged with their time (backend.log).
+SLOW_REQUEST_SECONDS = 1.0
+
 _ALLOWED_ORIGINS = {"http://localhost:1420", "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://127.0.0.1:1420"}
 
 class _AuthMiddleware(BaseHTTPMiddleware):
@@ -234,17 +239,23 @@ class _AuthMiddleware(BaseHTTPMiddleware):
             # Before the token-free paths too: no web page can see the app is installed.
             _log.warning(f"403 blocked origin: '{origin}' not in {_ALLOWED_ORIGINS}")
             return JSONResponse({"error": "forbidden"}, status_code=403)
-        if request.url.path in ("/health", "/chromium/status"):
-            return await call_next(request)
-        auth_header = request.headers.get("Authorization", "")
-        token = auth_header.removeprefix("Bearer ").strip()
-        if token != _API_TOKEN:
-            _log.warning(f"401 {request.method} {request.url.path}")
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        if any(request.url.path.startswith(p) for p in _rate_limited_prefixes):
-            if not _rate_limiter.is_allowed(request.url.path):
-                return JSONResponse({"error": "rate limited"}, status_code=429)
-        return await call_next(request)
+        if request.url.path not in ("/health", "/chromium/status"):
+            auth_header = request.headers.get("Authorization", "")
+            token = auth_header.removeprefix("Bearer ").strip()
+            # Constant time: != stops at the first differing character, so timing would hint at a prefix.
+            if not _secrets.compare_digest(token.encode("utf-8"), _API_TOKEN.encode("utf-8")):
+                _log.warning(f"401 {request.method} {request.url.path}")
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            if any(request.url.path.startswith(p) for p in _rate_limited_prefixes):
+                if not _rate_limiter.is_allowed(request.url.path):
+                    return JSONResponse({"error": "rate limited"}, status_code=429)
+        started = _time.monotonic()
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        took = _time.monotonic() - started
+        if took >= SLOW_REQUEST_SECONDS:   # so slow screens can be traced in backend.log
+            _log.info(f"SLOW {request.method} {request.url.path} -> {response.status_code} in {took:.2f} s")
+        return response
 
 app.add_middleware(_AuthMiddleware)
 
@@ -684,7 +695,7 @@ async def health():
     all_ok = db_ok and chromium_ok and llm_configured
     return {
         "status": "ok" if all_ok else "degraded",
-        "version": "1.3.7",
+        "version": "1.3.8",
         "frozen": getattr(sys, 'frozen', False),
         "checks": {
             "database": db_ok,
@@ -983,12 +994,24 @@ async def update_settings(settings: dict):
     sending a full list (e.g. blocked_domains) replaces it as before.
     """
     from core.config import SETTINGS_SECRETS, keep_masked
+    from core import documents
+    # Only the settings this page edits: keys the app manages itself, or that exist only for
+    # hand-editing (browser_allowed_local_hosts), can't be written through the API.
+    settings = {k: v for k, v in settings.items() if k in _SETTINGS_TYPES}
     problem = _settings_problem(settings)
     if problem:
         return _api_error("invalid_settings", problem, 400)
     stored = load_settings()
+    problem = await asyncio.to_thread(documents.settings_problem, settings, stored)
+    if problem:
+        return _api_error("invalid_settings", problem, 400)
     merged = {**stored, **keep_masked(settings, stored, SETTINGS_SECRETS)}
     save_settings(merged)
+    if "resume_path" in settings or "other_documents" in settings:
+        try:
+            await asyncio.to_thread(documents.sync, merged)
+        except OSError as e:
+            _log.warning(f"Couldn't update the app's copies of your documents: {e}")
     return {"success": True}
 
 
@@ -1890,11 +1913,12 @@ async def check_before_start(body: dict):
               else [dict(j, url=u) for u, j in jobs.items() if j.get("status") == "pending"])
     llm = load_llm_settings()
     profile = load_profile()
-    resume = (load_settings().get("resume_path") or "").strip()
+    from core import documents
+    resume = await asyncio.to_thread(documents.resume_file, load_settings())
     auth = await auth_status()
     problems = await asyncio.to_thread(lambda: run_checks.start_problems(
         llm_ready=_llm_ready(llm), provider=str(llm.get("provider") or ""), settings=load_runtime_settings(),
-        profile=profile, resume_ok=bool(resume and Path(resume).is_file()),
+        profile=profile, resume_ok=bool(resume),
         gmail_signed_in=bool((auth.get("gmail") or {}).get("logged_in"))))
     store = _get_memory_store()
     questions = (run_checks.start_questions(queued, jobs, store, profile)
@@ -2078,13 +2102,17 @@ async def apply_status():
 async def get_jobs(
     status: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
-    limit: int = Query(500, ge=1),
+    limit: int = Query(500, ge=1, le=JOBS_PAGE_MAX),
+    offset: int = Query(0, ge=0),
+    exclude_status: Optional[str] = Query(None, description="Leave out jobs with this status"),
+    summary: bool = Query(False, description="Leave out the posting text (has_description says if there is one)"),
     fields: Optional[str] = Query(None, description="Comma-separated fields to return (the url always)"),
 ):
-    """Get all jobs, optionally filtered by status and search.
+    """Jobs, newest first, optionally filtered by status and search; `offset`/`limit` page through them.
 
-    `fields` keeps the answer small for pages that count every job (Analytics):
-    the full jobs carry their descriptions.
+    `fields` keeps the answer small for pages that count every job (Analytics), and `summary`
+    for the job lists: the full jobs carry their descriptions (about 2 MB for 500 jobs, polled
+    every 2 s during a run). GET /jobs/detail gives one job in full.
     """
     jobs = _load_jobs()
     keep = {f.strip() for f in fields.split(",") if f.strip()} | {"url"} if fields else None
@@ -2092,6 +2120,8 @@ async def get_jobs(
     for url, job in jobs.items():
         job["url"] = url
         if status and job.get("status") != status:
+            continue
+        if exclude_status and job.get("status") == exclude_status:
             continue
         if search:
             q = search.lower()
@@ -2101,9 +2131,22 @@ async def get_jobs(
         result.append(job)
     # Sort by collected_at desc
     result.sort(key=lambda j: j.get("collected_at", ""), reverse=True)
+    page = result[offset:offset + limit]
     if keep is not None:
-        return [{k: v for k, v in j.items() if k in keep} for j in result[:limit]]
-    return result[:limit]
+        return [{k: v for k, v in j.items() if k in keep} for j in page]
+    if summary:
+        return [{**{k: v for k, v in j.items() if k != "description"},
+                 "has_description": bool((j.get("description") or "").strip())} for j in page]
+    return page
+
+
+@app.get("/jobs/detail")
+async def get_job_detail(url: str = Query(...)):
+    """One job in full (with its posting text), for a list that loaded summaries."""
+    jobs = _load_jobs()
+    if url not in jobs:
+        return _api_error("not_found", "Job not found", 404)
+    return {**jobs[url], "url": url}
 
 
 @app.get("/jobs/stats")
@@ -2331,7 +2374,9 @@ async def add_job_manually(body: dict):
         **({"name_source": "user"} if len(typed) == 2 else {}),
         "easy_apply": None,
         "status": "pending",
-        "source": body.get("source", "manual"),
+        # Always "manual": the source decides server-side things (the fit check, which board's
+        # limits apply to reading the posting), so it isn't taken from the request.
+        "source": "manual",
         "collected_at": datetime.now(timezone.utc).isoformat(),
         "applied_at": None,
         "error": None,
@@ -2726,7 +2771,8 @@ async def make_prep_sheet(body: dict):
     job = read_jobs().get(email.get("job_url") or "") if email.get("job_url") else None
     posting = await asyncio.to_thread(job_page.fetch, email["job_url"]) if job else None
     from cli.apply_jobs import resume_text
-    resume = resume_text(load_settings().get("resume_path") or "")
+    from core import documents
+    resume = await asyncio.to_thread(lambda: resume_text(documents.resume_file(load_settings())))
     try:
         text = await inbox.write_prep_sheet(create_llm(llm_settings), email, job,
                                             getattr(posting, "description", "") or "", resume, load_profile(),
@@ -2870,7 +2916,7 @@ async def get_memory_domains():
 
 
 @app.get("/memory/domain/{domain}")
-async def get_memories_for_domain(domain: str, limit: int = Query(50)):
+async def get_memories_for_domain(domain: str, limit: int = Query(50, ge=1, le=500)):
     store = _get_memory_store()
     if store:
         return store.search(website_domain=domain, success_only=False, limit=limit)
@@ -2878,7 +2924,7 @@ async def get_memories_for_domain(domain: str, limit: int = Query(50)):
 
 
 @app.get("/memory/search")
-async def search_memories(q: str = Query(""), limit: int = Query(50)):
+async def search_memories(q: str = Query(""), limit: int = Query(50, ge=1, le=500)):
     store = _get_memory_store()
     if not store or not q:
         return []
@@ -2930,27 +2976,26 @@ async def parse_resume_to_profile():
     """Read the user's resume PDF and use the configured LLM to extract profile fields."""
     import re as _re
 
+    from core import documents
     settings = load_settings()
     resume_path = settings.get("resume_path", "").strip()
     if not resume_path:
         return {"success": False, "message": "No resume path configured. Set it in Settings first."}
 
-    resume_file = Path(resume_path).resolve()
-    if not resume_file.exists():
-        return {"success": False, "message": f"Resume file not found: {resume_path}"}
-    if resume_file.suffix.lower() != ".pdf":
+    original = Path(resume_path).resolve()
+    if original.suffix.lower() != ".pdf":
         return {"success": False, "message": "Resume must be a PDF file."}
-    if not _inside_home(resume_file):
+    if not _inside_home(original):
         return {"success": False, "message": "Resume path must be within your home directory."}
+    # The app's checked copy (a real PDF, at most 10 MB), still there if the original moved.
+    copy = await asyncio.to_thread(documents.resume_file, settings)
+    if not copy:
+        return {"success": False, "message": f"Resume file not found: {resume_path}"}
+    resume_file = Path(copy).resolve()
 
     try:
-        import fitz  # pymupdf
-        doc = fitz.open(str(resume_file))
-        resume_text = ""
-        for page in doc:
-            resume_text += page.get_text()
-        doc.close()
-        resume_text = resume_text.strip()
+        # Off the event loop: a long PDF would otherwise stall every other request meanwhile.
+        resume_text = (await asyncio.to_thread(documents.pdf_text, str(resume_file))).strip()
         if not resume_text:
             return {"success": False, "message": "Could not extract any text from the resume PDF."}
     except Exception as e:
@@ -3116,8 +3161,8 @@ def _start_problem(apply: bool) -> str:
     if not _llm_ready(load_llm_settings()):
         return "Set up an AI model in Settings → AI model first."
     if apply:
-        resume = (load_settings().get("resume_path") or "").strip()
-        if not resume or not Path(resume).is_file():
+        from core import documents
+        if not documents.resume_file(load_settings()):
             return "Choose your resume PDF in Settings → Applications first."
         if not (load_profile().get("name") or "").strip():
             return "Fill in your name in Profile first."
@@ -3194,7 +3239,7 @@ async def get_dashboard():
 
 
 @app.get("/metrics/runs")
-async def get_metric_runs(limit: int = Query(50)):
+async def get_metric_runs(limit: int = Query(50, ge=1, le=5000)):
     metrics = _get_metrics_store()
     if metrics:
         return metrics.get_all_runs(limit=limit)
@@ -3211,7 +3256,7 @@ async def get_metric_domains():
 
 # ── Logs ──────────────────────────────────────────────────────────────────
 @app.get("/logs/runs/{run_id}")
-async def get_run_logs(run_id: str, limit: int = Query(500)):
+async def get_run_logs(run_id: str, limit: int = Query(500, ge=1, le=5000)):
     metrics = _get_metrics_store()
     if metrics:
         return metrics.get_run_logs(run_id, limit=limit)
@@ -3228,7 +3273,7 @@ async def get_job_logs(url: str = Query(...), limit: int = Query(400, ge=1, le=2
 
 
 @app.get("/logs/recent")
-async def get_recent_logs(limit: int = Query(100)):
+async def get_recent_logs(limit: int = Query(100, ge=1, le=2000)):
     metrics = _get_metrics_store()
     if metrics:
         return metrics.get_recent_logs(limit=limit)
@@ -3236,7 +3281,7 @@ async def get_recent_logs(limit: int = Query(100)):
 
 
 @app.get("/logs/runs")
-async def get_runs_with_logs(limit: int = Query(50)):
+async def get_runs_with_logs(limit: int = Query(50, ge=1, le=500)):
     metrics = _get_metrics_store()
     if metrics:
         return metrics.get_runs_with_logs(limit=limit)
@@ -3246,11 +3291,12 @@ async def get_runs_with_logs(limit: int = Query(50)):
 # ── Q&A Repository ────────────────────────────────────────────────────────
 
 @app.get("/qa")
-async def get_qa(search: str = Query(""), unanswered: bool = Query(False)):
+async def get_qa(search: str = Query(""), unanswered: bool = Query(False),
+                 limit: int = Query(5000, ge=1, le=10_000), offset: int = Query(0, ge=0)):
     store = _get_memory_store()
     if not store:
         return []
-    return store.qa_list(search=search, unanswered_only=unanswered)
+    return store.qa_list(search=search, unanswered_only=unanswered)[offset:offset + limit]
 
 @app.get("/qa/stats")
 async def get_qa_stats():
@@ -3480,7 +3526,8 @@ async def delete_tailored(url_hash: str):
 def _resume_block() -> str:
     """The saved resume's text for one-shot prompts, or "" when there is none to read."""
     from cli.apply_jobs import resume_text
-    text = resume_text(load_settings().get("resume_path", ""))
+    from core import documents
+    text = resume_text(documents.resume_file(load_settings()))
     return f"CANDIDATE RESUME (the source of truth for experience):\n{text}\n\n" if text else ""
 
 
@@ -3504,6 +3551,7 @@ async def generate_cover_letter(body: dict):
         return _api_error("no_llm", "No LLM configured. Set up an LLM provider in Settings first.")
 
     profile = load_profile()
+    resume_block = await asyncio.to_thread(_resume_block)   # PDF reading, off the event loop
 
     prompt = (
         "Write a professional cover letter for the following job application.\n\n"
@@ -3517,7 +3565,7 @@ async def generate_cover_letter(body: dict):
         f"Skills: {', '.join(profile.get('skills', []))}\n"
         f"Education: {_describe_education(profile.get('education', {}))}\n"
         f"Languages: {', '.join(profile.get('languages', []))}\n\n"
-        f"{_resume_block()}"
+        f"{resume_block}"
         "INSTRUCTIONS:\n"
         "- Write 3-4 paragraphs\n"
         "- Highlight relevant skills and experience that match the job requirements\n"

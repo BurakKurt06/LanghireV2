@@ -2901,10 +2901,13 @@ def remove_agent_files(agent) -> None:
 
 
 def other_documents() -> list[dict]:
-    """Extra files from Settings -> Other documents ([{"label", "path"}]) that exist on disk."""
-    from pathlib import Path as _Path
-    docs = config.load_runtime_settings().get("other_documents") or []
-    return [d for d in docs if isinstance(d, dict) and d.get("path") and _Path(d["path"]).is_file()]
+    """Extra files from Settings -> Other documents ([{"label", "path"}]): the app's checked copies
+    (same file names), refreshed when an original changed and kept when it was moved or deleted."""
+    try:
+        from core.documents import document_files
+    except ImportError:
+        from backend.core.documents import document_files
+    return document_files(config.load_runtime_settings())
 
 
 def documents_instructions(documents: list[dict]) -> str:
@@ -3069,9 +3072,11 @@ def resume_text(path: str, limit: int = RESUME_TEXT_LIMIT) -> str:
     "COMPANY | Title" pasted whole into Job Title).
     """
     try:
-        import fitz  # pymupdf
-        with fitz.open(path) as doc:
-            text = "\n".join(page.get_text() for page in doc)
+        try:
+            from core.documents import pdf_text
+        except ImportError:
+            from backend.core.documents import pdf_text
+        text = pdf_text(path, limit=limit)   # first pages only, size-capped
     except Exception:
         return ""
     text = re.sub(r"[ \t]+", " ", text)
@@ -3170,12 +3175,23 @@ def _friendly_error(raw: str) -> str:
     return raw
 
 
-_MARKER = re.compile(r"\s*@@(?:LEARNING|QUESTION|JOB_APPLIED):\s*\{[^{}]*\}")
+# Starts at "@@", not at the whitespace before it: a leading \s* made sub() quadratic on long runs
+# of spaces (0.9 s on 20,000). The whitespace in front of a note still goes with it (see below).
+_MARKER = re.compile(r"@@(?:LEARNING|QUESTION|JOB_APPLIED):\s*\{[^{}]*\}")
 
 
 def strip_markers(text: str) -> str:
     """The agent's text without its @@LEARNING / @@QUESTION notes (those are for the app, not the user)."""
-    cleaned = _MARKER.sub("", text or "")
+    text = text or ""
+    pieces, last = [], 0
+    for match in _MARKER.finditer(text):
+        start = match.start()
+        while start > last and text[start - 1].isspace():   # the whitespace before the note
+            start -= 1
+        pieces.append(text[last:start])
+        last = match.end()
+    pieces.append(text[last:])
+    cleaned = "".join(pieces)
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
@@ -3615,6 +3631,14 @@ async def _apply_claimed(job: dict, profile: dict, qa: dict, applied_labels: lis
                   "current resume. Tailor it again to use one.")
     except Exception as e:  # never silently: say the base resume is used and why
         print(f"  ⚠️  [W{worker_id}] Couldn't check for a tailored resume ({e}): applying with your current resume")
+    if resume_path == settings_resume and settings_resume:
+        # The app's checked copy of the resume (same file name), refreshed when the original
+        # changed and still there if the original was moved or deleted.
+        try:
+            from core.documents import resume_file
+        except ImportError:
+            from backend.core.documents import resume_file
+        resume_path = await asyncio.to_thread(resume_file, {"resume_path": settings_resume}) or settings_resume
 
     # Jobs no longer come only from LinkedIn: pasted links, Handshake and Intern
     # Insider all land here. Telling the agent a greenhouse.io URL is "on

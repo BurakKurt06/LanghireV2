@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useId, useRef } from "react";
 import { Check, Loader2 } from "lucide-react";
 import { getProfile, patchProfile, getCountries } from "../lib/api";
 import type { CandidateProfile, CountryConfig } from "../lib/types";
-import { PageHeader, LoadingSpinner, Section } from "../components/ui";
+import { PageHeader, PageSkeleton, Section } from "../components/ui";
 import ProfileResume from "../components/ResumeFile";
 import TagInputShared from "../components/ui/TagInput";
 import { DEFAULT_JOB_SEARCH, withDefaults } from "../lib/jobSearch";
@@ -208,7 +208,7 @@ export default function Profile() {
     else pending.request.then(send, send);                       // after it, so the newer one lands last
   }, []);
 
-  if (loading) return <LoadingSpinner />;
+  if (loading) return <PageSkeleton cards={0} rows={4} />;
 
   if (loadFailed) {
     return (

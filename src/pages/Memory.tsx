@@ -1,10 +1,8 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Brain, Search, Trash2, Download, ChevronRight, RefreshCw, Globe, Loader2 } from "lucide-react";
 import { getMemoryStats, getMemoryDomains, getMemoriesForDomain, searchMemories, cleanupMemories, decayMemories, exportMemories } from "../lib/api";
-import { trackEvent } from "../lib/analytics";
-import { markStart, measureAndTrack } from "../lib/perf";
 import type { DomainInfo, Memory as MemoryType } from "../lib/types";
-import { PageHeader, LoadingSpinner } from "../components/ui";
+import { PageHeader, PageSkeleton } from "../components/ui";
 import { useTranslation } from "react-i18next";
 
 const CATEGORY_COLORS: Record<string, string> = {
@@ -28,7 +26,6 @@ export default function Memory() {
   const [loadingMemories, setLoadingMemories] = useState(false);
 
   useEffect(() => {
-    markStart("memory_page_load");
     Promise.all([
       getMemoryStats(),
       getMemoryDomains(),
@@ -38,47 +35,49 @@ export default function Memory() {
         setDomains(Array.isArray(d) ? (d as DomainInfo[]) : []);
       })
       .catch(() => {})
-      .finally(() => { setLoading(false); measureAndTrack("memory_page_load"); });
+      .finally(() => { setLoading(false); });
   }, []);
 
+  // Only the newest search or domain click may fill the list: an older answer arriving last
+  // used to replace it.
+  const latestLoad = useRef(0);
   const selectDomain = (domain: string) => {
+    const load = ++latestLoad.current;
     setSelectedDomain(domain);
     setSearchResults(null);
     setLoadingMemories(true);
     getMemoriesForDomain(domain)
-      .then((data) => setMemories((data as MemoryType[]) || []))
-      .catch(() => setMemories([]))
-      .finally(() => setLoadingMemories(false));
+      .then((data) => { if (load === latestLoad.current) setMemories((data as MemoryType[]) || []); })
+      .catch(() => { if (load === latestLoad.current) setMemories([]); })
+      .finally(() => { if (load === latestLoad.current) setLoadingMemories(false); });
   };
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!searchQuery.trim()) { setSearchResults(null); return; }
+    const load = ++latestLoad.current;
+    if (!searchQuery.trim()) { setSearchResults(null); setLoadingMemories(false); return; }
     setSelectedDomain(null);
     setLoadingMemories(true);
     searchMemories(searchQuery)
-      .then((data) => setSearchResults((data as MemoryType[]) || []))
-      .catch(() => setSearchResults([]))
-      .finally(() => setLoadingMemories(false));
+      .then((data) => { if (load === latestLoad.current) setSearchResults((data as MemoryType[]) || []); })
+      .catch(() => { if (load === latestLoad.current) setSearchResults([]); })
+      .finally(() => { if (load === latestLoad.current) setLoadingMemories(false); });
   };
 
   const handleDecay = async () => {
     if (!confirm(t("confirm.decay"))) return;
     const result = await decayMemories(30);
-    trackEvent("memory_decay", { affected: result.affected });
     alert(t("toast.decayed", { count: result.affected }));
   };
 
   const handleCleanup = async () => {
     if (!confirm(t("confirm.cleanup"))) return;
     const result = await cleanupMemories();
-    trackEvent("memory_cleanup", { deleted: result.deleted });
     alert(t("toast.deleted", { count: result.deleted }));
   };
 
   const handleExport = async () => {
     const data = await exportMemories();
-    trackEvent("memory_export", { count: data.length });
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -90,7 +89,7 @@ export default function Memory() {
 
   const displayMemories = searchResults !== null ? searchResults : memories;
 
-  if (loading) return <LoadingSpinner />;
+  if (loading) return <PageSkeleton cards={0} rows={4} />;
 
   return (
     <div>

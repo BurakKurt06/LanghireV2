@@ -1,14 +1,14 @@
 import { useState, useEffect, useCallback, lazy, Suspense } from "react";
 import AgentAttention from "./components/AgentAttention";
-import { Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { Routes, Route, Navigate } from "react-router-dom";
 import Sidebar from "./components/layout/Sidebar";
 import ErrorBoundary from "./components/ErrorBoundary";
 import SetupWizard from "./components/SetupWizard";
 import { getSetupStatus, getSettings } from "./lib/api";
-import { initAnalytics, trackPageView } from "./lib/analytics";
-import { trackStartupComplete, markStart, measureAndTrack } from "./lib/perf";
+import { rememberCrashReportConsent } from "./lib/crashReports";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { Wand2, Loader2 } from "lucide-react";
+import { PageSkeleton } from "./components/ui";
+import { Wand2 } from "lucide-react";
 
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Profile = lazy(() => import("./pages/Profile"));
@@ -20,11 +20,7 @@ const QA = lazy(() => import("./pages/QA"));
 const Inbox = lazy(() => import("./pages/Inbox"));
 
 function PageLoader() {
-  return (
-    <div className="flex items-center justify-center h-64">
-      <Loader2 className="w-8 h-8 animate-spin text-primary" />
-    </div>
-  );
+  return <PageSkeleton />;
 }
 
 export default function App() {
@@ -33,32 +29,20 @@ export default function App() {
   const [wizardChecked, setWizardChecked] = useState(false);
   const [wizardPaused, setWizardPaused] = useState(false);
   const [wizardStep, setWizardStep] = useState(0);
-  const location = useLocation();
 
   useEffect(() => {
-    trackStartupComplete();
-    markStart("backend_connect");
     getSettings()
-      .then((s) => {
-        measureAndTrack("backend_connect");
-        initAnalytics(s.telemetry_enabled === true);  // opt-in
-      })
-      .catch(() => initAnalytics(false));  // settings unknown: no consent
+      .then((s) => rememberCrashReportConsent(s.telemetry_enabled === true))  // opt-in
+      .catch(() => rememberCrashReportConsent(false));  // settings unknown: no consent
   }, []);
 
   useEffect(() => {
-    trackPageView(location.pathname);
-  }, [location.pathname]);
-
-  useEffect(() => {
     let cancelled = false;
-    markStart("backend_startup");
     async function check() {
       for (let i = 0; i < 15; i++) {
         try {
           const status = await getSetupStatus();
           if (!cancelled) {
-            measureAndTrack("backend_startup");
             if (!status.onboarding_completed) {
               setShowWizard(true);
             }

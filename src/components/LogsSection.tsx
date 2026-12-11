@@ -3,7 +3,7 @@ import { ScrollText, ChevronRight, Loader2, RefreshCw, CheckCircle, XCircle } fr
 import { getRunsWithLogs, getRunLogs } from "../lib/api";
 import type { RunWithLogs, RunLog } from "../lib/types";
 import LogLine from "./LogLine";
-import { LoadingSpinner } from "./ui";
+import { ListSkeleton } from "./ui";
 import { useTranslation } from "react-i18next";
 
 /** The saved logs of past runs (Settings → App & browser → Logs). One job's own log is on its job card. */
@@ -36,7 +36,7 @@ export default function LogsSection() {
     }
   };
 
-  if (loading) return <LoadingSpinner />;
+  if (loading) return <ListSkeleton rows={3} />;
 
   return (
     <div>
